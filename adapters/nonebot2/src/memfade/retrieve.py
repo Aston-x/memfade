@@ -158,7 +158,8 @@ class MemoryRetriever:
             if resolved in (MemoryStatus.ARCHIVED, MemoryStatus.SUPERSEDED):
                 continue
             hit = self._score(mem, channels[mem.id]["scores"], ts)
-            hit.tier = "fact" if resolved is MemoryStatus.ACTIVE else "echo"
+            if resolved is not MemoryStatus.ACTIVE:
+                hit.tier = "echo"
             if hit.score >= cfg.min_score:
                 scored.append(hit)
 
@@ -326,6 +327,14 @@ class MemoryRetriever:
         )
 
         tier = "fact" if mem.status is MemoryStatus.ACTIVE else "echo"
+        if mem.valid_to is not None and float(mem.valid_to) <= now:
+            tier = "echo"
+            score *= 0.85
+        elif mem.valid_from is not None and float(mem.valid_from) > now:
+            tier = "echo"
+        elif bool((mem.meta or {}).get("needs_review")):
+            tier = "echo"
+            score *= 0.9
         return RetrievalHit(
             memory=mem,
             score=round(score, 6),
@@ -402,6 +411,7 @@ class MemoryRetriever:
         header: str = "记忆",
         exclude_ids: Optional[set[int]] = None,
         require_match: bool = False,
+        now: Optional[float] = None,
     ) -> MemoryContext:
         """把命中结果分层、限额、渲染成一段可注入的文本。
 
@@ -438,7 +448,7 @@ class MemoryRetriever:
                     continue
                 if hit.relevance < cfg.echo_min_relevance:
                     continue
-                line = self._render_echo(hit)
+                line = self._render_echo(hit, now=now)
                 cost = estimate_tokens(line)
                 if used + cost > cfg.budget_tokens and (fact_lines or echo_lines):
                     continue
@@ -556,10 +566,22 @@ class MemoryRetriever:
             body = composed
         return f"- {_clip(body, self.config.retrieval.max_item_chars)}"
 
-    def _render_echo(self, hit: RetrievalHit) -> str:
+    def _render_echo(self, hit: RetrievalHit, *, now: Optional[float] = None) -> str:
         mem = hit.memory
         body = mem.summary.strip() or mem.content.strip()
-        return f"- （可能已经变了，仅供参考）{_clip(body, self.config.retrieval.max_item_chars)}"
+        meta = mem.meta or {}
+        ts = float(now if now is not None else time.time())
+        if meta.get("needs_review"):
+            prefix = "（部分佐证已变更，待复核）"
+        elif mem.valid_to is not None and float(mem.valid_to) <= ts:
+            day = time.strftime("%Y-%m-%d", time.localtime(float(mem.valid_to)))
+            prefix = f"（有效期至 {day}，仅供参考）"
+        elif mem.valid_from is not None and float(mem.valid_from) > ts:
+            day = time.strftime("%Y-%m-%d", time.localtime(float(mem.valid_from)))
+            prefix = f"（将于 {day} 生效）"
+        else:
+            prefix = "（可能已经变了，仅供参考）"
+        return f"- {prefix}{_clip(body, self.config.retrieval.max_item_chars)}"
 
     def build_profile(
         self,

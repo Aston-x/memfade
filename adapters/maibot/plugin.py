@@ -94,234 +94,60 @@ if _memfade_module is None or _memfade_resolved not in _memfade_ok:
 PLUGIN_ID = "memfade.memory"
 SOURCE_KIND = "plugin:memfade"
 
-
-class PluginSectionConfig(PluginConfigBase):
-    """插件基础配置。"""
-
-    __ui_label__ = "插件"
-    __ui_icon__ = "package"
-    __ui_order__ = 0
-
-    enabled: bool = Field(default=False, description="是否启用记忆插件")
-    config_version: str = Field(default="2.0.0", description="配置版本")
-    verbose: bool = Field(default=False, description="是否输出详细日志")
-
-
-class MemorySectionConfig(PluginConfigBase):
-    """记忆行为配置。"""
-
-    __ui_label__ = "记忆"
-    __ui_icon__ = "brain"
-    __ui_order__ = 1
-
-    inject_enabled: bool = Field(default=True, description="是否把记忆注入对话上下文")
-    inject_header: str = Field(default="记忆", description="注入块的小标题")
-    max_inject_tokens: int = Field(default=600, description="注入上下文的 token 预算")
-    top_k: int = Field(default=8, description="每轮最多召回几条记忆")
-    echo_max: int = Field(default=3, description="最多注入几条已淡出的旧记忆")
-    profile_mode: str = Field(
-        default="relevant",
-        description="「关于对方」画像注入模式：relevant=只在问到旧事/关系线索时，always=每轮常驻，off=关闭",
-    )
-    profile_items: int = Field(default=6, description="「关于对方」画像最多几条")
-    profile_chars: int = Field(default=300, description="画像块字数上限")
-
-    extract_enabled: bool = Field(default=True, description="是否从对话中抽取记忆")
-    extract_every_n: int = Field(default=3, description="每隔多少轮抽取一次")
-    flush_idle_minutes: int = Field(default=10, description="会话安静多久后把攒下的消息抽成记忆")
-    extract_min_messages: int = Field(default=2, description="一轮里至少几条消息才抽取")
-    min_importance: float = Field(
-        default=0.45,
-        description="低于此显著性的内容不入库（稳定事实的门槛；事件类另有低门槛）",
-    )
-    store_evidence: bool = Field(
-        default=True,
-        description="给每条记忆存「依据原话」：面板上能看见它是从哪句话来的，"
-        "写入前的闸门也靠它核对「记忆里的断言是不是模型自己加的」",
-    )
-
-    self_names: list[str] = Field(
-        default_factory=list,
-        description="机器人自己的名字：主语是它时不入库（留空则自动读宿主 bot_config 的 nickname）",
-    )
-    focus_subjects: list[str] = Field(
-        default_factory=list,
-        description="只记这些主语的事（留空=不限制；群聊里认识很多人时用）",
-    )
-    subject_hint: str = Field(
-        default="",
-        description="抽取提示词里的人物提示，形如「（BotName / Alice）」",
-    )
-    require_person_subject: bool = Field(
-        default=True,
-        description="主语必须是人（对话里出现过的名字或常见身份称呼），公共知识不入库",
-    )
-    strip_quotes: bool = Field(
-        default=True,
-        description="抽取前剥掉被引用的原文与合并转发（污染的最大来源）",
-    )
-
-    use_host_llm: bool = Field(default=True, description="抽取与摘要复用宿主 LLM")
-    llm_task_name: str = Field(default="memory", description="宿主模型任务名（memory/utils 均可）")
-    use_host_embedding: bool = Field(default=True, description="向量检索复用宿主嵌入模型")
-
-    db_filename: str = Field(default="memfade.db", description="记忆数据库文件名")
-    cross_session: bool = Field(default=False, description="是否允许跨会话共享（默认关闭）")
-
-
-class FadeSectionConfig(PluginConfigBase):
-    """淡化策略配置。"""
-
-    __ui_label__ = "淡化"
-    __ui_icon__ = "trending-down"
-    __ui_order__ = 2
-
-    recall_alpha: float = Field(default=0.35, description="被想起时的强度回升幅度")
-    weaken_alpha: float = Field(default=0.5, description="被削弱时的强度下降幅度")
-    archive_after_days: int = Field(default=0, description="归档多少天后物理删除（0=永不删）")
-    maintain_interval_minutes: int = Field(default=60, description="整理任务的间隔（分钟）")
-    gist_enabled: bool = Field(default=True, description="淡出时是否压缩成一行摘要")
-
-
-class MemFadePluginConfig(PluginConfigBase):
-    """插件总配置。"""
-
-    plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
-    memory: MemorySectionConfig = Field(default_factory=MemorySectionConfig)
-    fade: FadeSectionConfig = Field(default_factory=FadeSectionConfig)
-
-
-class HostLLMClient:
-    """把宿主的 LLM 能力包装成 memfade 的 LLM 协议。"""
-
-    def __init__(self, plugin: "MemFadePlugin", task_name: str = "memory") -> None:
-        self._plugin = plugin
-        self._task_name = task_name
-
-    async def complete(
-        self,
-        prompt: str,
-        *,
-        system: str = "",
-        max_tokens: int = 800,
-        temperature: float = 0.2,
-    ) -> str:
-        messages: List[Dict[str, str]] = []
-        if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": prompt})
-        result = await self._plugin.ctx.llm.generate(
-            messages,
-            task_name=self._task_name,
-            max_tokens=int(max_tokens),
-            temperature=float(temperature),
-        )
-        if not isinstance(result, dict):
-            return ""
-        if not result.get("success", True):
-            raise RuntimeError(str(result.get("error") or "宿主 LLM 调用失败"))
-        return str(result.get("response") or "")
-
-
-class HostEmbeddingClient:
-    """把宿主的嵌入能力包装成 memfade 的 Embedding 协议。"""
-
-    def __init__(self, plugin: "MemFadePlugin") -> None:
-        self._plugin = plugin
-
-    async def embed(self, texts: Sequence[str]) -> List[List[float]]:
-        items = list(texts)
-        if not items:
-            return []
-        result = await self._plugin.ctx.llm.embed(texts=items, task_name="embedding")
-        if not isinstance(result, dict) or not result.get("success", False):
-            return [[] for _ in items]
-        out: List[List[float]] = []
-        for entry in result.get("results") or []:
-            vector = entry.get("embedding") if isinstance(entry, dict) else None
-            out.append([float(v) for v in (vector or [])])
-        while len(out) < len(items):
-            out.append([])
-        return out[: len(items)]
+from memfade_adapter.clients import HostEmbeddingClient, HostLLMClient
+from memfade_adapter.commands import (
+    handle_cmd_forget,
+    handle_cmd_memory,
+    handle_cmd_remember,
+)
+from memfade_adapter.config import (
+    FadeSectionConfig,
+    MaintenanceSectionConfig,
+    MemFadePluginConfig,
+    MemorySectionConfig,
+    PluginSectionConfig,
+    build_engine_config as _build_engine_config_impl,
+    host_bot_names as _host_bot_names_impl,
+    self_names as _self_names_impl,
+)
+from memfade_adapter.panel_api import (
+    api_canonicalize,
+    api_clear_scope,
+    api_consolidate,
+    api_curve,
+    api_delete_memory,
+    api_do_search,
+    api_edit_memory,
+    api_export,
+    api_extract_check,
+    api_import,
+    api_overview,
+    api_quality,
+    api_search,
+    api_selfcheck,
+    api_stats,
+    api_why,
+    busiest_scope_id,
+    canonicalize_chunked,
+)
 
 
 def _host_bot_names() -> List[str]:
-    """从宿主配置里读机器人自己的名字。
+    """从宿主配置里读机器人自己的名字。"""
 
-    为什么要自动读：记忆库是「关于对方」的，而**最容易被污染的一类**
-    就是「机器人自己的事」——主语写成机器人自己的名字。
-    让部署者手填一遍是漏填的温床，所以能自动读就自动读。
-
-    读不到就返回空列表（此时不拦主语），不猜、不硬编码。
-    """
-
-    names: List[str] = []
-    try:
-        # 插件目录形如 <MaiBot根>/plugins/<插件名>，往上两级就是宿主根目录。
-        host_root = os.path.dirname(os.path.dirname(_HERE))
-        config_path = os.path.join(host_root, "config", "bot_config.toml")
-        if not os.path.exists(config_path):
-            return names
-        with open(config_path, "r", encoding="utf-8") as handle:
-            for line in handle:
-                stripped = line.strip()
-                if not stripped.startswith("nickname"):
-                    continue
-                _, _, value = stripped.partition("=")
-                value = value.split("#", 1)[0].strip().strip('"').strip("'")
-                if value:
-                    names.append(value)
-                break
-    except Exception:
-        return names
-    return names
+    return _host_bot_names_impl(_HERE)
 
 
 def _self_names(plugin: "MemFadePlugin") -> List[str]:
     """机器人自己的名字：配置里写的优先，否则自动读宿主配置。"""
 
-    configured = [str(n).strip() for n in (plugin.config.memory.self_names or []) if str(n).strip()]
-    return configured or _host_bot_names()
+    return _self_names_impl(plugin, _HERE)
 
 
 def _build_engine_config(plugin: "MemFadePlugin", db_path: str) -> MemFadeConfig:
     """把插件配置翻译成核心配置。"""
 
-    cfg = plugin.config
-    mem = cfg.memory
-    fade = cfg.fade
-    focus = tuple(str(n).strip() for n in (mem.focus_subjects or []) if str(n).strip())
-    data = {
-        "storage": {"db_path": db_path, "enable_fts": True, "enable_vector": mem.use_host_embedding},
-        "extraction": {
-            "enabled": mem.extract_enabled,
-            "every_n_turns": max(1, int(mem.extract_every_n)),
-            "min_messages": max(1, int(mem.extract_min_messages)),
-            "min_importance": float(mem.min_importance),
-            "store_evidence": bool(mem.store_evidence),
-            "max_per_batch": 8,
-            "use_rules_fallback": True,
-            "promote_cross_scope": bool(mem.cross_session),
-            "subject_hint": str(mem.subject_hint or ""),
-            "self_names": tuple(_self_names(plugin)),
-            "focus_subjects": tuple(focus),
-            "require_person_subject": bool(mem.require_person_subject),
-            "strip_quotes": bool(mem.strip_quotes),
-        },
-        "retrieval": {
-            "top_k": max(1, int(mem.top_k)),
-            "budget_tokens": max(50, int(mem.max_inject_tokens)),
-            "echo_max": max(0, int(mem.echo_max)),
-        },
-        "fade": {
-            "recall_alpha": float(fade.recall_alpha),
-            "weaken_alpha": float(fade.weaken_alpha),
-            "gist_enabled": bool(fade.gist_enabled),
-            "archive_after_days": max(0, int(fade.archive_after_days)),
-        },
-        "maintenance": {"enabled": True, "interval_seconds": max(60, int(fade.maintain_interval_minutes) * 60)},
-    }
-    return MemFadeConfig.from_dict(data)
+    return _build_engine_config_impl(plugin, db_path, _HERE)
 
 
 class MemFadePlugin(MaiBotPlugin):
@@ -844,20 +670,21 @@ class MemFadePlugin(MaiBotPlugin):
             if self.config.memory.use_host_embedding:
                 vector = await engine.embed_query(query)
             profile = (
-                engine.retriever.profile(
-                    scope.key(),
+                await engine.aprofile(
+                    scope,
                     max_items=max(0, int(self.config.memory.profile_items)),
                     max_chars=max(0, int(self.config.memory.profile_chars)),
                 )
                 if self._should_inject_profile(query)
                 else None
             )
-            context = engine.build_context(
+            context = await engine.abuild_context(
                 query,
                 scope,
                 query_vector=vector,
                 header=self.config.memory.inject_header or "记忆",
                 exclude_ids=profile.ids if profile is not None else (),
+                reinforce=False,
             )
             body = self._wrap_context(context.text, profile.text if profile is not None else "")
             if not body:
@@ -912,15 +739,15 @@ class MemFadePlugin(MaiBotPlugin):
             if self.config.memory.use_host_embedding:
                 vector = await engine.embed_query(query)
             profile = (
-                engine.retriever.profile(
-                    scope.key(),
+                await engine.aprofile(
+                    scope,
                     max_items=max(0, int(self.config.memory.profile_items)),
                     max_chars=max(0, int(self.config.memory.profile_chars)),
                 )
                 if self._should_inject_profile(query)
                 else None
             )
-            context = engine.build_context(
+            context = await engine.abuild_context(
                 query,
                 scope,
                 query_vector=vector,
@@ -1264,168 +1091,7 @@ class MemFadePlugin(MaiBotPlugin):
     async def cmd_memory(self, **kwargs: Any) -> tuple:
         """记忆查询命令。"""
 
-        stream_id = str(kwargs.get("stream_id") or "")
-        groups = kwargs.get("matched_groups")
-        groups = groups if isinstance(groups, dict) else {}
-        action = str(groups.get("action") or "").strip()
-        query = str(groups.get("query") or "").strip()
-        engine = self._engine
-        if engine is None:
-            return False, "记忆引擎还没准备好", 1
-
-        scope = self._scope_from_kwargs(kwargs)
-        if action in ("整理", "maintain"):
-            report = await engine.consolidate(scope)
-            await self.ctx.send.text(
-                f"整理完成：扫描 {report.scanned} 条，淡出 {report.decayed} 条，"
-                f"合并 {report.merged} 条，取代 {report.superseded} 条。",
-                stream_id,
-            )
-            return True, "整理完成", 0
-
-        if action in ("清空", "clear", "wipe"):
-            # 破坏性操作：**必须带确认词**，而且只清当前会话。
-            confirm = str(groups.get("query") or "").strip()
-            if confirm not in ("确认", "confirm", "确定", "yes"):
-                await self.ctx.send.text(
-                    "清空记忆是不可逆的。要清空这个会话的全部记忆，请发："
-                    "/记忆 清空 确认",
-                    stream_id,
-                )
-                return True, "等待确认", 0
-            cleared = engine.clear_scope(scope)
-            await self.ctx.send.text(
-                "这个会话的记忆已清空（%d 条）。" % cleared,
-                stream_id,
-            )
-            return True, "已清空", 0
-
-        if action in ("接管", "takeover", "体检", "check"):
-            # 「接管」= 让 memfade 当唯一的长期记忆板块。
-            # 插件不能改宿主配置（SDK 只给读接口），
-            # 所以这里给的是**现状 + 要改哪几行**。
-            lines = ["记忆板块现状：", "· memfade（本插件）：长期记忆的主板，已就绪"]
-            conflicts = []
-            probes = (
-                ("a_memorix.integration.enable_memory_query_tool", "模型能检索旧记忆库"),
-                ("a_memorix.integration.person_fact_writeback_enabled", "旧系统自动抽取人物事实"),
-                ("a_memorix.integration.chat_summary_writeback_enabled", "旧系统自动写回聊天摘要"),
-                ("a_memorix.integration.enable_person_profile_injection", "旧画像注入对话"),
-                ("a_memorix.integration.heuristic_memory_recall_enabled", "旧系统「自然拉起」旧记忆"),
-            )
-            for key, why in probes:
-                try:
-                    value = await self.ctx.config.get(key, False)
-                except Exception:
-                    continue
-                if value:
-                    conflicts.append((key, why))
-            if conflicts:
-                lines.append("· 宿主还有一套旧的长期记忆系统在跑：")
-                for key, why in conflicts:
-                    lines.append("    - %s（%s）" % (key, why))
-                lines.append(
-                    "  退场：把上面几项改成 false，"
-                    "并跑插件目录的 tools/retire_legacy_memory.py 清掉旧数据。"
-                )
-            else:
-                lines.append("· 宿主没有别的长期记忆系统在跑 —— 记忆只走 memfade 这条路。")
-            await self.ctx.send.text("\n".join(lines), stream_id)
-            return True, "已返回记忆板块现状", 0
-
-        if action in ("搜", "search"):
-            # 显式检索必须真的命中：「搜」是用户在找东西，
-            # 不该把「最近写入」但跟关键词无关的记忆一并列出来。
-            vector = await engine.embed_query(query) if query else None
-            hits = engine.recall(
-                query, scope, top_k=8, query_vector=vector, require_match=True
-            )
-            if not hits:
-                await self.ctx.send.text("没找到相关的记忆。", stream_id)
-                return True, "没找到相关记忆", 0
-            lines = []
-            for hit in hits:
-                marker = "（已淡出）" if hit.tier == "echo" else ""
-                lines.append(f"· {hit.memory.content}{marker}")
-            await self.ctx.send.text("记得这些：\n" + "\n".join(lines), stream_id)
-            return True, f"找到 {len(hits)} 条记忆", 0
-
-        if action in ("修正", "fix", "改"):
-            # 抽取难免出错（把「今天」写成「每天」、把一次性的吩咐写成长期偏好）。
-            # 出错之后得有个**补救口**：主人自己改一条，
-            # 比整库清空的代价小得多。
-            raw = str(groups.get("query") or "").strip()
-            old, new = split_repair_request(raw)
-            if not old or not new:
-                await self.ctx.send.text(
-                    "要改哪条？照这个格式发：/记忆 修正 老内容 => 新内容",
-                    stream_id,
-                )
-                return True, "格式不对", 0
-            updated = await engine.repair(scope, old, new)
-            if updated is None:
-                await self.ctx.send.text("没找到要改的那条记忆。", stream_id)
-                return True, "没找到", 0
-            previous = str((updated.meta or {}).get("previous_content") or "")
-            await self.ctx.send.text(
-                f"改好了：{previous}\n现在记的是：{updated.content}", stream_id
-            )
-            return True, "已修正", 0
-
-        if action in ("置顶", "pin", "取消置顶", "unpin"):
-            pinned = action in ("置顶", "pin")
-            if not query:
-                await self.ctx.send.text("要置顶（或取消置顶）哪条？给点内容片段。", stream_id)
-                return True, "缺少内容", 0
-            vector = await engine.embed_query(query) if query else None
-            hits = engine.recall(
-                query, scope, top_k=5, query_vector=vector, require_match=True
-            )
-            if not hits:
-                await self.ctx.send.text("没找到相关的记忆。", stream_id)
-                return True, "没找到相关记忆", 0
-            target = hits[0].memory
-            engine.pin(target.id, pinned=pinned)
-            verb = "置顶了" if pinned else "取消置顶了"
-            await self.ctx.send.text(f"{verb}：{target.content}", stream_id)
-            return True, "已" + verb, 0
-
-        stats = engine.stats(scope)
-        by_status = stats.get("by_status") or {}
-        await self.ctx.send.text(
-            "这个会话目前记住了 {total} 条：活跃 {active} 条，淡出中 {fading} 条，"
-            "已成摘要 {gisted} 条，已归档 {archived} 条。".format(
-                total=stats.get("total", 0),
-                active=by_status.get("active", 0),
-                fading=by_status.get("fading", 0),
-                gisted=by_status.get("gisted", 0),
-                archived=by_status.get("archived", 0),
-            ),
-            stream_id,
-        )
-        # 光给数字不够：**主人得能一眼看出库里存了什么**。
-        # 「记忆库被污染了」这种问题，只有看得见才发现得了。
-        try:
-            ids = [mid for mid, _ in engine.store.recent(scope.key(), limit=8)]
-            recent = sorted(
-                engine.store.get_many(ids),
-                key=lambda m: m.created_at,
-                reverse=True,
-            )
-        except Exception:
-            recent = []
-        if recent:
-            lines = ["最近记下的："]
-            for mem in recent:
-                marker = "（已淡出）" if mem.status.value != "active" else ""
-                lines.append(f"· {mem.content}{marker}")
-                # 依据原话：让人一眼看出这条是从哪句话来的。
-                # 「记忆库被污染了」这种问题，只有看得见才发现得了。
-                quote = str((mem.meta or {}).get("quote") or "").strip()
-                if quote:
-                    lines.append(f"  依据：{quote}")
-            await self.ctx.send.text("\n".join(lines), stream_id)
-        return True, "已返回记忆统计", 0
+        return await handle_cmd_memory(self, **kwargs)
 
     @Command(
         "记住",
@@ -1435,46 +1101,7 @@ class MemFadePlugin(MaiBotPlugin):
     async def cmd_remember(self, **kwargs: Any) -> tuple:
         """显式记住。"""
 
-        stream_id = str(kwargs.get("stream_id") or "")
-        groups = kwargs.get("matched_groups")
-        groups = groups if isinstance(groups, dict) else {}
-        content = str(groups.get("content") or "").strip()
-        engine = self._engine
-        if engine is None or not content:
-            return False, "没听清要记住什么", 1
-        scope = self._scope_from_kwargs(kwargs)
-        # 一段话塞进一条记忆，等于一颗炸弹：注入时只能截断，
-        # 矛盾检测也抓不住。按标点拆成「一件事一条」再记。
-        # 主人点名要记的，只拦「临时状态/临时情绪」这种记了也没用的；
-        # 主语范围（focus_subjects）不拦——那是主人自己的判断。
-        verdict = check_remember_request(
-            MemoryDraft(content=content, kind=MemoryKind.SEMANTIC, importance=0.95),
-            focus_subjects=(),
-            self_names=_self_names(self),
-        )
-        if verdict.action == "drop":
-            await self.ctx.send.text("这个记不住：%s。" % verdict.reason, stream_id)
-            return True, "没记下来", 0
-        draft = MemoryDraft(
-            content=content,
-            kind=MemoryKind.SEMANTIC,
-            importance=0.95,
-            cross_scope=bool(self.config.memory.cross_session),
-            source="command",
-        )
-        memories = engine.remember_atomic(draft, scope)
-        await engine.embed_memories(memories)
-        written = [m.content for m in memories]
-        if not written:
-            return False, "没记下来（可能被判定为不重要或重复）", 1
-        if len(written) == 1:
-            await self.ctx.send.text(f"记住了：{written[0]}", stream_id)
-        else:
-            await self.ctx.send.text(
-                "记住了这 %d 件事：\n%s" % (len(written), "\n".join("- " + w for w in written)),
-                stream_id,
-            )
-        return True, "已记住", 0
+        return await handle_cmd_remember(self, _self_names(self), **kwargs)
 
     @Command(
         "忘掉",
@@ -1484,26 +1111,7 @@ class MemFadePlugin(MaiBotPlugin):
     async def cmd_forget(self, **kwargs: Any) -> tuple:
         """忘掉一条记忆。"""
 
-        stream_id = str(kwargs.get("stream_id") or "")
-        groups = kwargs.get("matched_groups")
-        groups = groups if isinstance(groups, dict) else {}
-        content = str(groups.get("content") or "").strip()
-        engine = self._engine
-        if engine is None or not content:
-            return False, "没听清要忘掉什么", 1
-        scope = self._scope_from_kwargs(kwargs)
-        # 忘掉是破坏性操作：必须真的匹配上，不能误删「最近写入」的那条。
-        vector = await engine.embed_query(content) if content else None
-        hits = engine.recall(
-            content, scope, top_k=5, query_vector=vector, require_match=True
-        )
-        if not hits:
-            await self.ctx.send.text("没找到要忘掉的记忆。", stream_id)
-            return True, "没找到", 0
-        target = hits[0].memory
-        engine.forget(target.id)
-        await self.ctx.send.text(f"忘掉了：{target.content}", stream_id)
-        return True, "已忘掉", 0
+        return await handle_cmd_forget(self, **kwargs)
 
     # ------------------------------------------------------------------ #
     # 工具：让机器人自己决定要不要记
@@ -1624,7 +1232,7 @@ class MemFadePlugin(MaiBotPlugin):
             vector = None
         # ⚠ require_match=True：显式检索必须真的命中，
         # 不把「最近写入」但跟问题无关的记忆混进来。
-        hits = engine.recall(text, scope, top_k=top_k, query_vector=vector, require_match=True)
+        hits = await engine.arecall(text, scope, top_k=top_k, query_vector=vector, require_match=True)
         if not hits:
             return {"name": "recall_memories", "content": "记忆库里没有相关的记录。"}
         lines = []
@@ -1642,539 +1250,85 @@ class MemFadePlugin(MaiBotPlugin):
 
     @API("memfade_stats", description="读取记忆引擎的状态统计", version="1")
     async def memfade_stats(self) -> Dict[str, Any]:
-        """记忆引擎概览。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"enabled": False, "total": 0, "by_status": {}}
-        stats = engine.stats()
-        stats["enabled"] = bool(self.config.plugin.enabled)
-        stats["db_path"] = engine.store.db_path
-        stats["maintain_ticks"] = self._maintain_ticks
-        stats["known_scopes"] = sorted(self._scopes)
-        stats["buffered"] = {k: len(v) for k, v in self._buffer.items() if v}
-        return stats
+        return await api_stats(self)
 
     @API("memfade_overview", description="记忆引擎总览：各淡化档位分布与最近记忆", version="1")
     async def memfade_overview(self, limit: int = 20) -> Dict[str, Any]:
-        """管理界面用的总览数据。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"total": 0, "chart": [], "recent": [], "by_status": {}}
-        counts = engine.store.status_counts()
-        chart = [
-            {"label": "活跃", "value": counts.get("active", 0)},
-            {"label": "淡出中", "value": counts.get("fading", 0)},
-            {"label": "已成摘要", "value": counts.get("gisted", 0)},
-            {"label": "已归档", "value": counts.get("archived", 0)},
-            {"label": "已被取代", "value": counts.get("superseded", 0)},
-        ]
-        recent = []
-        for mem in engine.store.iter_all(limit=max(1, min(100, int(limit)))):
-            recent.append(
-                {
-                    "id": mem.id,
-                    "content": mem.content[:80],
-                    "kind": mem.kind.value,
-                    "status": mem.status.value,
-                    "importance": round(mem.importance, 2),
-                    "strength": round(engine.effective_strength(mem), 2),
-                    "recall_count": mem.recall_count,
-                    "scope": mem.scope_key,
-                    # 依据原话：让人一眼看出这条是从哪句话来的。
-                    "quote": str((mem.meta or {}).get("quote") or "")[:120],
-                }
-            )
-        return {
-            "total": engine.store.count(),
-            "by_status": counts,
-            "chart": chart,
-            "recent": recent,
-            "maintain_ticks": self._maintain_ticks,
-            "known_scopes": sorted(self._scopes),
-            "buffered": {k: len(v) for k, v in self._buffer.items() if v},
-            "buffered_total": sum(len(v) for v in self._buffer.values() if v),
-        }
+        return await api_overview(self, limit=limit)
 
     @API("memfade_do_search", description="在记忆库里检索（WebUI 动作）", version="1")
     async def memfade_do_search(self, query: str = "", limit: int = 10) -> Dict[str, Any]:
-        """执行检索，结果存起来供表格显示。"""
-
-        engine = self._engine
-        if engine is None:
-            self._last_search = []
-            return {"count": 0}
-        # ⚠ 别用固定的 "webui" 作用域：那儿一条记忆都没有，
-        # 面板的检索框永远搜不出东西。默认看记忆最多的那个会话。
-        chat_id = self._busiest_scope_id(engine) or "webui"
-        scope = Scope(platform="qq", chat_type="session", chat_id=chat_id)
-        # 面板的调用预算是 11 秒，这里可以多等一会儿取向量
-        vector = await engine.embed_query(query, timeout=8.0) if query else None
-        hits = engine.recall(
-            query,
-            scope,
-            top_k=max(1, min(50, int(limit))),
-            query_vector=vector,
-            require_match=bool(query),
-        )
-        self._last_search = [
-            {
-                "content": hit.memory.content[:100],
-                "kind": hit.memory.kind.value,
-                "tier": hit.tier,
-                "score": round(hit.score, 3),
-                "importance": round(hit.memory.importance, 2),
-                "strength": round(hit.strength_eff, 2),
-            }
-            for hit in hits
-        ]
-        return {"count": len(self._last_search)}
+        return await api_do_search(self, query=query, limit=limit)
 
     @API("memfade_search_result", description="读取上一次检索的结果", version="1")
     async def memfade_search_result(self) -> Dict[str, Any]:
-        """表格数据源。"""
-
         return {"results": getattr(self, "_last_search", [])}
 
     @API("memfade_search", description="按关键词检索记忆", version="1")
     async def memfade_search(self, query: str = "", limit: int = 8) -> Dict[str, Any]:
-        """检索记忆。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"results": []}
-        scope = Scope(platform="qq", chat_type="private", chat_id="webui")
-        vector = await engine.embed_query(query, timeout=8.0) if query else None
-        hits = engine.recall(
-            query,
-            scope,
-            top_k=max(1, min(20, int(limit))),
-            query_vector=vector,
-            require_match=bool(query),
-        )
-        return {
-            "results": [
-                {
-                    "content": hit.memory.content,
-                    "kind": hit.memory.kind.value,
-                    "status": hit.memory.status.value,
-                    "tier": hit.tier,
-                    "score": hit.score,
-                    "importance": hit.memory.importance,
-                    "strength": hit.strength_eff,
-                    "recall_count": hit.memory.recall_count,
-                }
-                for hit in hits
-            ]
-        }
+        return await api_search(self, query=query, limit=limit)
 
     @API("memfade_consolidate", description="立刻跑一轮记忆整理", version="1")
     async def memfade_consolidate(self) -> Dict[str, Any]:
-        """手动触发整理。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"error": "引擎未就绪"}
-        report = await engine.consolidate()
-        return report.as_dict()
+        return await api_consolidate(self)
 
     @API("memfade_selfcheck", description="自检：跑一遍注入流程并返回将要写入的 item", version="1")
     async def memfade_selfcheck(self, query: str = "今天吃什么") -> Dict[str, Any]:
-        """在**运行中的插件实例**里跑一遍注入流程。
-
-        返回值里能看到最终塞进模型的 item 结构，
-        用来确认「记忆块真的能被宿主接受」，而不只是单元测试通过。
-        """
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        scope = Scope(platform="qq", chat_type="session", chat_id="selfcheck")
-        latest = engine.store.iter_all(limit=1)
-        if latest:
-            # 用最近有记忆的那个会话，自检才有东西可检
-            scope = Scope.from_key(latest[0].scope_key)
-        items = [
-            {
-                "item_type": "UserMessageItem",
-                "meta": {
-                    "item_id": "selfcheck-user",
-                    "logical_turn_id": "selfcheck-turn",
-                    "timestamp": datetime.now().isoformat(),
-                },
-                "parts": [{"type": "text", "text": query}],
-            }
-        ]
-        result = await self._inject_into_items(
-            {"items": items, "item_schema_version": 1, "session_id": scope.chat_id},
-            # 诊断动作**不碰记忆库**：注入会强化记忆（强度、锚点、被想起次数），
-            # 而被想起次数还参与间隔重复成长——诊断一次就等于给记忆续命。
-            reinforce=False,
-        )
-        if result is None:
-            return {"ok": True, "injected": False, "reason": "没有召回任何记忆"}
-        modified = result["modified_kwargs"]
-        injected = modified["items"][0]
-        return {
-            "ok": True,
-            "injected": True,
-            "item_count": len(modified["items"]),
-            "item_schema_version": modified.get("item_schema_version"),
-            "item": injected,
-        }
+        return await api_selfcheck(self, query=query)
 
     @API("memfade_extract_check", description="自检：用一段示例对话跑一遍 LLM 抽取", version="1")
     async def memfade_extract_check(self, conversation: str = "") -> Dict[str, Any]:
-        """验证「抽取 → 判重 → 落库」这条链路在运行中是否正常。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        sample = conversation or (
-            "用户：我叫BotName，以后叫我小许就行\n"
-            "机器人：好的，BotName，记住了\n"
-            "用户：我最喜欢吃辣的东西，不吃香菜\n"
-            "机器人：记住了"
-        )
-        messages = []
-        for line in sample.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("用户："):
-                messages.append({"role": "user", "content": line[3:].strip(), "speaker": "用户"})
-            elif line.startswith("机器人："):
-                messages.append({"role": "assistant", "content": line[4:].strip(), "speaker": "机器人"})
-            elif "：" in line:
-                # 「Alice：xxx」这种带名字的写法也算——
-                # 有名字才测得出「主语纪律」那几道闸门。
-                speaker, _, content = line.partition("：")
-                messages.append(
-                    {"role": "user", "content": content.strip(), "speaker": speaker.strip()}
-                )
-        try:
-            # ⚠ 加个超时：LLM 慢的时候（MiniMax 的 thinking 可能跑到 60 秒+）
-            # WebUI 的网关会先 504，按钮就变成「点了没反应」。
-            # 这里自己兜住：超时就说清楚是超时，别让面板报错。
-            try:
-                result = await asyncio.wait_for(
-                    engine.extractor.extract(messages, source="selfcheck"), timeout=25.0
-                )
-            except asyncio.TimeoutError:
-                return {
-                    "ok": True,
-                    "used_llm": False,
-                    "error": "",
-                    "note": "宿主 LLM 超过 25 秒没返回，本次没走 LLM（规则兜底可用）",
-                    "draft_count": 0,
-                    "drafts": [],
-                }
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        return {
-            "ok": True,
-            "used_llm": result.used_llm,
-            "error": result.error,
-            "draft_count": len(result.drafts),
-            "drafts": [
-                {
-                    "content": d.content,
-                    "kind": d.kind.value,
-                    "importance": round(d.importance, 3),
-                    "subject": d.subject,
-                    "predicate": d.predicate,
-                    "object": d.object,
-                    "cross_scope": d.cross_scope,
-                }
-                for d in result.drafts
-            ],
-            "dropped": [
-                {"content": content, "reason": reason} for content, reason in result.dropped
-            ],
-        }
+        return await api_extract_check(self, conversation=conversation)
 
     @API("memfade_curve", description="读取淡化曲线（各记忆种类的保留率）", version="1")
     async def memfade_curve(self, days: int = 60) -> Dict[str, Any]:
-        """淡化曲线：给面板看「记忆是怎么一点点退场的」。"""
-
-        from memfade.decay import decay_curve
-        from memfade.types import MemoryKind
-
-        span = max(7, min(365, int(days)))
-        curve = decay_curve(MemoryKind.EPISODIC, importance=0.4, recall_count=0, days=span)
-        points = [{"day": i, "value": value} for i, value in enumerate(curve)]
-
-        milestones = (7, 30, 90, 365)
-        table = []
-        labels = {
-            MemoryKind.EPISODIC: "事件",
-            MemoryKind.SEMANTIC: "事实",
-            MemoryKind.PREFERENCE: "喜好",
-            MemoryKind.RELATION: "关系",
-            MemoryKind.SKILL: "做法",
-        }
-        for kind in (
-            MemoryKind.EPISODIC,
-            MemoryKind.SEMANTIC,
-            MemoryKind.PREFERENCE,
-            MemoryKind.RELATION,
-            MemoryKind.SKILL,
-        ):
-            row = {"kind": labels.get(kind, kind.value)}
-            for days in milestones:
-                value = decay_curve(kind, importance=0.5, recall_count=0, days=days)
-                row[f"d{days}"] = value[-1]
-            table.append(row)
-        return {"points": points, "table": table, "days": span}
+        return await api_curve(days=days)
 
     @API("memfade_canonicalize", description="把零散事实规范化成「一件事一条」", version="1")
     async def memfade_canonicalize(self, facts: Any = None) -> Dict[str, Any]:
-        """用宿主 LLM 规范化旧事实（迁移旧记忆时用）。
-
-        走宿主自己的 LLM 服务而不是裸 HTTP——某些模型（如 MiniMax）
-        默认开着 thinking，裸调用容易把 token 全烧在思考上、输出为空。
-
-        ``facts`` 收字符串或列表都行：WebUI 的声明式 action 只允许标量参数，
-        所以列表走 JSON 字符串传进来。
-        """
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        if isinstance(facts, str):
-            try:
-                facts = json.loads(facts)
-            except json.JSONDecodeError:
-                facts = [facts]
-        items = [str(f).strip() for f in (facts or []) if str(f).strip()]
-        if not items:
-            return {"ok": True, "items": []}
-        try:
-            # 同样加超时（理由见 extract_check）：面板按钮不能因为模型慢就 504。
-            try:
-                out = await asyncio.wait_for(
-                    self._canonicalize_chunked(engine, items), timeout=60.0
-                )
-            except asyncio.TimeoutError:
-                return {"ok": False, "error": "宿主 LLM 超过 60 秒没返回，先看看宿主 LLM 通不通"}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        return {"ok": True, "items": out}
+        return await api_canonicalize(self, facts=facts)
 
     @API("memfade_why", description="解释「为什么召回了这些记忆」", version="1")
     async def memfade_why(self, query: str = "", limit: int = 6, session_id: str = "") -> Dict[str, Any]:
-        """拆开每个打分分量，说明每条记忆为什么被召回。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        chat_id = session_id or self._busiest_scope_id(engine) or "explain"
-        scope = Scope(platform="qq", chat_type="session", chat_id=chat_id)
-        try:
-            # 向量要在这里算：宿主的面板是异步的，
-            # 引擎内部的同步取向量在事件循环里会直接放弃（不阻塞事件循环）。
-            vector = await engine.embed_query(query, timeout=8.0) if query else None
-            rows = engine.explain(
-                query, scope, top_k=max(1, min(20, int(limit))), query_vector=vector
-            )
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        self._last_explain = rows
-        return {"ok": True, "scope": scope.key(), "results": rows}
+        return await api_why(self, query=query, limit=limit, session_id=session_id)
 
     @API("memfade_why_result", description="读取上一次「为什么召回」的结果", version="1")
     async def memfade_why_result(self) -> Dict[str, Any]:
-        """面板表格的数据源。"""
-
         return {"results": getattr(self, "_last_explain", [])}
 
     @API("memfade_quality", description="记忆库体检：长度、分句、三元组覆盖、重复", version="1")
     async def memfade_quality(self) -> Dict[str, Any]:
-        """记忆库健康度。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        try:
-            return {"ok": True, "report": engine.diagnose()}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        return await api_quality(self)
 
     @API("memfade_export", description="导出记忆（JSON）", version="1")
     async def memfade_export(self, limit: int = 5000) -> Dict[str, Any]:
-        """导出记忆，方便备份或迁移到别的系统。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        try:
-            rows = engine.export()
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        return {"ok": True, "count": len(rows), "memories": rows[: max(1, min(20000, int(limit)))]}
+        return await api_export(self, limit=limit)
 
     @API("memfade_clear_scope", description="清空当前会话的记忆（不可逆）", version="1")
     async def memfade_clear_scope(self) -> Dict[str, Any]:
-        """清空当前会话的记忆。
-
-        清空是**产品动作**（「忘掉我们聊过的一切」），
-        所以放在核心、每个适配器都能暴露成命令或按钮。
-        面板上的按钮带二次确认，聊天里的命令要带「确认」两个字。
-        """
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        try:
-            scope = self._scope_from_kwargs({})
-            cleared = engine.clear_scope(scope)
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        return {"ok": True, "cleared": cleared}
+        return await api_clear_scope(self)
 
     @API("memfade_import", description="导入记忆（JSON：导出文件 / 别的机器的库）", version="1")
     async def memfade_import(self, payload: str = "", scope_id: str = "") -> Dict[str, Any]:
-        """导入一批记忆。
+        return await api_import(self, payload=payload, scope_id=scope_id)
 
-        **记忆是用户的数据**——换机器、换机器人、换框架都得能带走。
-        只有导出没有导入，等于「只能看不能搬」。
-        """
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        text = (payload or "").strip()
-        if not text:
-            return {"ok": False, "error": "没有内容可导入"}
-        try:
-            data = json.loads(text)
-        except Exception as exc:
-            return {"ok": False, "error": "不是合法 JSON：%s" % exc}
-        if isinstance(data, dict):
-            items = data.get("memories") or data.get("rows") or []
-        elif isinstance(data, list):
-            items = data
-        else:
-            items = []
-        if not items:
-            return {"ok": False, "error": "JSON 里没有记忆条目"}
-        try:
-            scope = None
-            target = (scope_id or "").strip()
-            if target:
-                scope = Scope(platform="qq", chat_type="session", chat_id=target)
-            written = engine.import_memories(items, scope)
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        return {
-            "ok": True,
-            "written": len(written),
-            "skipped": len(items) - len(written),
-            "sample": [m.content for m in written[:5]],
-        }
-
-    @API(
-        "memfade_edit_memory",
-        description="改掉记错的那条记忆（内容 / 依据原话）",
-        version="1",
-    )
+    @API("memfade_edit_memory", description="改掉记错的那条记忆（内容 / 依据原话）", version="1")
     async def memfade_edit_memory(
         self, memory_id: str = "", content: str = "", quote: str = ""
     ) -> Dict[str, Any]:
-        """改一条已经入库的记忆。
+        return await api_edit_memory(self, memory_id=memory_id, content=content, quote=quote)
 
-        抽取难免出错（把「今天」写成「每天」、把一次性的吩咐写成长期偏好）。
-        出错之后得有个**补救口**：主人自己改一条，比整库清空代价小得多。
-        """
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        try:
-            mid = int(str(memory_id).strip())
-        except Exception:
-            return {"ok": False, "error": "记忆编号不对"}
-        if mid <= 0:
-            return {"ok": False, "error": "记忆编号不对"}
-        old = engine.store.get(mid)
-        if old is None:
-            return {"ok": False, "error": "没有编号为 %d 的记忆" % mid}
-        new_text = (content or "").strip()
-        if not new_text:
-            return {"ok": False, "error": "新内容是空的"}
-        updated = engine.edit_memory(mid, content=new_text, quote=(quote or None))
-        if updated is None:
-            return {"ok": False, "error": "改写失败"}
-        # 内容变了，旧向量就对不上了——重算，否则检索会悄悄失准。
-        await engine.embed_memories([updated])
-        return {
-            "ok": True,
-            "id": updated.id,
-            "old": old.content,
-            "content": updated.content,
-            "quote": str((updated.meta or {}).get("quote") or ""),
-        }
-
-    @API(
-        "memfade_delete_memory",
-        description="删掉一条记错的记忆",
-        version="1",
-    )
+    @API("memfade_delete_memory", description="删掉一条记错的记忆", version="1")
     async def memfade_delete_memory(self, memory_id: str = "") -> Dict[str, Any]:
-        """删掉一条记忆（物理删除，不是归档）。"""
-
-        engine = self._engine
-        if engine is None:
-            return {"ok": False, "error": "引擎未就绪"}
-        try:
-            mid = int(str(memory_id).strip())
-        except Exception:
-            return {"ok": False, "error": "记忆编号不对"}
-        target = engine.store.get(mid)
-        if target is None:
-            return {"ok": False, "error": "没有编号为 %d 的记忆" % mid}
-        engine.forget(mid, hard=True)
-        return {"ok": True, "id": mid, "content": target.content}
+        return await api_delete_memory(self, memory_id=memory_id)
 
     def _busiest_scope_id(self, engine) -> str:
-        """找记忆最多的那个会话——面板默认看它。"""
+        return busiest_scope_id(engine)
 
-        best_key = ""
-        best_count = 0
-        try:
-            rows = engine.store.scope_counts()
-        except Exception:
-            return ""
-        for key, count in rows:
-            if count > best_count:
-                best_count = count
-                best_key = key
-        return best_key.split(":", 2)[-1] if best_key else ""
-
-    async def _canonicalize_chunked(self, engine, items: List[str], depth: int = 0) -> List[Dict[str, Any]]:
-        """分批规范化；某批失败就**拆成两半再试**。
-
-        有些模型（比如开着 thinking 的 MiniMax）在长输入下会把 token
-        全烧在思考上、最后输出为空。拆小重来比直接放弃可靠得多。
-        """
-
-        out: List[Dict[str, Any]] = []
-        chunk_size = 10 if depth == 0 else 5
-        for start in range(0, len(items), chunk_size):
-            chunk = items[start : start + chunk_size]
-            try:
-                out.extend(await engine.extractor.canonicalize(chunk))
-            except Exception as exc:
-                if len(chunk) > 1 and depth < 3:
-                    mid = len(chunk) // 2
-                    out.extend(await self._canonicalize_chunked(engine, chunk[:mid], depth + 1))
-                    out.extend(await self._canonicalize_chunked(engine, chunk[mid:], depth + 1))
-                    continue
-                self.ctx.logger.warning("[memfade] 规范化这批失败：%s", exc)
-                for text in chunk:
-                    out.append({"content": text, "subject": "", "predicate": "", "object": ""})
-        return out
+    async def _canonicalize_chunked(
+        self, engine, items: List[str], depth: int = 0
+    ) -> List[Dict[str, Any]]:
+        return await canonicalize_chunked(self, engine, items, depth=depth)
 
 def create_plugin() -> MemFadePlugin:
     """创建插件实例。"""

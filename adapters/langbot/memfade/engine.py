@@ -83,7 +83,9 @@ class MemoryEngine:
         self.extractor = MemoryExtractor(self.config.extraction, llm)
         self.retriever = MemoryRetriever(self.store, self.config, self.policy)
         self._embed_one = make_embedder(embedder) if self.config.storage.enable_vector else None
-        self.consolidator = ConsolidationService(self.store, self.config, self.policy, self.extractor)
+        self.consolidator = ConsolidationService(
+            self.store, self.config, self.policy, self.extractor, embed_fn=self.embed_memories
+        )
         self.last_dropped: list[tuple[str, str]] = []
         """上一次抽取里被「主语纪律」丢掉的候选：(内容, 原因)。"""
 
@@ -205,6 +207,8 @@ class MemoryEngine:
             predicate=draft.predicate,
             object=draft.object,
             source=draft.source,
+            valid_from=draft.valid_from,
+            valid_to=draft.valid_to,
             meta={**dict(draft.meta), **(meta or {})},
         )
         self.store.add(memory, fts_text(content))
@@ -282,6 +286,12 @@ class MemoryEngine:
         await self.embed_memories(written)
         return written
 
+    def _embedder_model(self) -> str:
+        """获取当前嵌入模型名（优先从客户端实例读取，其次读取配置）。"""
+
+        model = getattr(self.embedder, "model", "") if self.embedder is not None else ""
+        return str(model or self.config.embedding.model or "").strip()
+
     async def embed_memories(self, memories: Sequence[Memory]) -> int:
         """给还没向量的记忆补向量。返回补上的条数。
 
@@ -293,15 +303,156 @@ class MemoryEngine:
 
         if self._embed_one is None:
             return 0
+        model_name = self._embedder_model()
         count = 0
         for mem in memories or ():
             if mem is None or not mem.id:
                 continue
             vector = await self.embed_query(mem.content)
             if vector:
-                self.store.set_embedding(mem.id, vector)
+                self.store.set_embedding(mem.id, vector, model=model_name)
                 count += 1
         return count
+
+    async def reembed_all(
+        self,
+        *,
+        batch_size: int = 32,
+        scope: Optional[Scope] = None,
+    ) -> dict[str, Any]:
+        """安全全量重嵌（更换嵌入模型或维度变更后使用）。
+
+        先对第一条样本探活新模型并确认维度非空，成功后再清空旧向量并分批写回；
+        探活失败时绝不破坏已有向量。
+        """
+
+        if self.embedder is None:
+            return {"updated": 0, "failed": True, "error": "未配置嵌入模型"}
+        scope_key = scope.key() if scope else None
+        targets = (
+            self.store.iter_owned_scope(scope_key, limit=100000)
+            if scope_key
+            else self.store.iter_all(limit=100000)
+        )
+        targets = [m for m in targets if m.content.strip()]
+        if not targets:
+            return {"updated": 0, "failed": False, "dim": 0}
+
+        try:
+            probe_vecs = await self.embedder.embed([targets[0].content])
+        except Exception as exc:
+            return {"updated": 0, "failed": True, "error": f"嵌入模型探活失败: {exc}"}
+        if not probe_vecs or not probe_vecs[0]:
+            return {"updated": 0, "failed": True, "error": "嵌入模型返回空向量"}
+        new_dim = len(probe_vecs[0])
+        model_name = self._embedder_model()
+
+        sig = self.store.embedding_signature()
+        if scope_key and sig["dim"] and sig["dim"] != new_dim:
+            return {
+                "updated": 0,
+                "failed": True,
+                "error": f"维度变化（{sig['dim']}→{new_dim}）时不支持仅重嵌单个作用域，请全库重嵌",
+            }
+
+        self.store.clear_embeddings(
+            scope_key=scope_key, new_model=model_name, new_dim=new_dim
+        )
+        self.store.set_embedding(targets[0].id, probe_vecs[0], model=model_name)
+        updated = 1
+        step = max(1, int(batch_size))
+        rest = targets[1:]
+        for start in range(0, len(rest), step):
+            chunk = rest[start : start + step]
+            try:
+                vecs = await self.embedder.embed([m.content for m in chunk])
+            except Exception as exc:
+                return {
+                    "updated": updated,
+                    "failed": True,
+                    "dim": new_dim,
+                    "error": f"重嵌中断（已更新 {updated} 条）: {exc}",
+                }
+            for mem, vec in zip(chunk, vecs):
+                if vec and len(vec) == new_dim:
+                    self.store.set_embedding(mem.id, vec, model=model_name)
+                    updated += 1
+        return {
+            "updated": updated,
+            "failed": False,
+            "model": model_name,
+            "dim": new_dim,
+        }
+
+    async def arecall(
+        self,
+        query: str,
+        scope: Scope,
+        *,
+        now: Optional[float] = None,
+        top_k: Optional[int] = None,
+        kinds: Optional[Sequence[str]] = None,
+        query_vector: Optional[Sequence[float]] = None,
+        require_match: Optional[bool] = None,
+    ) -> list[RetrievalHit]:
+        """异步不阻塞版 recall（在工作线程执行 SQLite 与向量矩阵检索）。"""
+
+        return await asyncio.to_thread(
+            self.recall,
+            query,
+            scope,
+            now=now,
+            top_k=top_k,
+            kinds=kinds,
+            query_vector=query_vector,
+            require_match=require_match,
+        )
+
+    async def abuild_context(
+        self,
+        query: str,
+        scope: Scope,
+        *,
+        now: Optional[float] = None,
+        top_k: Optional[int] = None,
+        header: str = "记忆",
+        reinforce: bool = True,
+        query_vector: Optional[Sequence[float]] = None,
+        exclude_ids: Optional[Sequence[int]] = None,
+        require_match: Optional[bool] = None,
+    ) -> MemoryContext:
+        """异步不阻塞版 build_context。"""
+
+        return await asyncio.to_thread(
+            self.build_context,
+            query,
+            scope,
+            now=now,
+            top_k=top_k,
+            header=header,
+            reinforce=reinforce,
+            query_vector=query_vector,
+            exclude_ids=exclude_ids,
+            require_match=require_match,
+        )
+
+    async def aprofile(
+        self,
+        scope: Scope,
+        *,
+        now: Optional[float] = None,
+        max_items: int = 8,
+        max_chars: int = 400,
+    ) -> Any:
+        """异步不阻塞版 retriever.profile。"""
+
+        return await asyncio.to_thread(
+            self.retriever.profile,
+            scope.key(),
+            now=now,
+            max_items=max_items,
+            max_chars=max_chars,
+        )
 
     def _find_near_duplicate(self, content: str, scope_key: str) -> Optional[Memory]:
         """近似重复检测。命中的话把旧记忆强化一下而不是新建。"""
@@ -425,6 +576,7 @@ class MemoryEngine:
             header=header,
             exclude_ids=set(exclude_ids or ()),
             require_match=require_match,
+            now=now,
         )
         if reinforce and context.hits:
             self.reinforce([h.memory.id for h in context.hits], now=now)
@@ -651,6 +803,16 @@ class MemoryEngine:
                 predicate=str(item.get("predicate") or ""),
                 object=str(item.get("object") or ""),
                 source=str(item.get("source") or "import"),
+                valid_from=(
+                    _safe_float(item.get("valid_from"), 0.0, lo=0.0, hi=1e12)
+                    if item.get("valid_from") is not None
+                    else None
+                ),
+                valid_to=(
+                    _safe_float(item.get("valid_to"), 0.0, lo=0.0, hi=1e12)
+                    if item.get("valid_to") is not None
+                    else None
+                ),
                 meta=dict(item.get("meta") or {}),
             )
             memory.id = self.store.add(memory, fts_tokens=fts_text(memory.content))
@@ -689,24 +851,37 @@ class MemoryEngine:
         ts = float(now or time.time())
         if pinned:
             updated = apply_event(mem, MemoryEvent.PIN, now=ts, policy=self.policy)
+            meta = dict(updated.meta or {})
+            meta["manual_pin"] = True
+            updated.meta = meta
         else:
             # 取消置顶：回到普通衰减（档位重新按强度算）。
-            updated = replace(mem, pinned=False, updated_at=ts)
+            meta = dict(mem.meta or {})
+            meta.pop("manual_pin", None)
+            updated = replace(mem, pinned=False, meta=meta, updated_at=ts)
             updated.status = resolve_status(updated, ts, self.policy)
         self.store.update(updated, fts_text(updated.content))
         return True
 
     def forget(self, memory_id: int, *, hard: bool = False, now: Optional[float] = None) -> bool:
-        """遗忘。默认只是归档（原文保留可审计），hard=True 才物理删除。"""
+        """遗忘。默认只是归档（原文保留可审计），hard=True 才物理删除。
+
+        两种模式都会级联通知引用该源记忆的观察结论进入待复核状态。
+        """
 
         if hard:
-            return self.store.delete(memory_id)
+            return self.store.delete(memory_id, cascade_observations=True)
         mem = self.store.get(memory_id)
         if mem is None:
             return False
-        updated = apply_event(mem, MemoryEvent.SUPERSEDE, now=float(now or time.time()), policy=self.policy)
+        ts = float(now if now is not None else time.time())
+        updated = apply_event(mem, MemoryEvent.SUPERSEDE, now=ts, policy=self.policy)
         updated.status = MemoryStatus.ARCHIVED
         self.store.update(updated, fts_text(updated.content))
+        if mem.kind != MemoryKind.OBSERVATION:
+            self.store.invalidate_derived_observations(
+                mem.scope_key, mem.id, reason="archived", now=ts
+            )
         return True
 
     def edit_memory(
@@ -738,10 +913,12 @@ class MemoryEngine:
         if mem is None:
             return None
         ts = float(now if now is not None else time.time())
+        content_changed = False
         if content is not None:
             text = str(content).strip()
             if not text:
                 return None
+            content_changed = text != mem.content
             mem.content = text
             # 摘要与向量都是按旧内容算的，改完就过期了。
             mem.summary = ""
@@ -762,6 +939,10 @@ class MemoryEngine:
             mem.meta = {**dict(mem.meta or {}), **(meta_patch or {})}
         mem.updated_at = ts
         self.store.update(mem, fts_text(mem.content))
+        if content_changed and mem.kind != MemoryKind.OBSERVATION:
+            self.store.invalidate_derived_observations(
+                mem.scope_key, mem.id, reason="edited", now=ts
+            )
         return mem
 
     async def consolidate(
@@ -852,11 +1033,20 @@ class MemoryEngine:
                 )
                 protected += len(rows)
 
+        sig = self.store.embedding_signature()
+        mismatched = (
+            self.store.count_mismatched_embedding(sig["dim"]) if sig["dim"] else 0
+        )
         return {
             "total": total,
             "by_status": counts,
             "protected_count": protected,
-            "healthy": total >= 0,  # always true if we got here
+            "embedding_model": sig["model"],
+            "embedding_dim": sig["dim"],
+            "without_embedding": self.store.count_without_embedding(),
+            "mismatched_embedding": mismatched,
+            "vec_cache_entries": self.store.vec_cache_size,
+            "healthy": total >= 0 and mismatched == 0,
         }
 
     # ------------------------------------------------------------------ #
@@ -870,7 +1060,7 @@ class MemoryEngine:
             return
         vector = self._embed_sync(memory.content)
         if vector:
-            self.store.set_embedding(memory.id, vector)
+            self.store.set_embedding(memory.id, vector, model=self._embedder_model())
 
     def _embed_sync(self, content: str) -> Optional[list[float]]:
         """同步取向量。

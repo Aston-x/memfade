@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
 import struct
@@ -20,6 +21,8 @@ import time
 from typing import Any, Dict, Iterable, Optional, Sequence
 
 from .types import Memory, MemoryKind, MemoryStatus
+
+_LOG = logging.getLogger("memfade.store")
 
 try:  # numpy 可选：装了走矩阵运算，没装走纯 Python
     import numpy as _np
@@ -49,10 +52,17 @@ CREATE TABLE IF NOT EXISTS memories (
     object        TEXT    NOT NULL DEFAULT '',
     source        TEXT    NOT NULL DEFAULT '',
     superseded_by INTEGER,
+    valid_from    REAL,
+    valid_to      REAL,
     content_hash  TEXT    NOT NULL DEFAULT '',
     fts_tokens    TEXT    NOT NULL DEFAULT '',
     meta          TEXT    NOT NULL DEFAULT '{}',
     embedding     BLOB
+);
+
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_mem_scope_status ON memories(scope_key, status);
@@ -87,7 +97,7 @@ END;
 # 为什么需要：插件是**装到别人机器上**的——
 # 老版本建出来的库必须能直接被新版本打开，
 # 不能因为多了一列就 INSERT 报错、插件起不来。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _declared_columns() -> Dict[str, str]:
@@ -140,6 +150,8 @@ def _row_to_memory(row: sqlite3.Row) -> Memory:
         object=row["object"] or "",
         source=row["source"] or "",
         superseded_by=row["superseded_by"],
+        valid_from=row["valid_from"] if "valid_from" in row.keys() else None,
+        valid_to=row["valid_to"] if "valid_to" in row.keys() else None,
         meta=meta if isinstance(meta, dict) else {},
         embedding=row["embedding"],
     )
@@ -196,18 +208,114 @@ def _median(values: Sequence[float]) -> float:
     return (items[mid - 1] + items[mid]) / 2.0
 
 
+# 单值互斥谓语：同一主语在当前时刻通常只有一个取值。
+# 多值累加谓语（喜欢/爱喝/不吃/讨厌/怕/玩/养/有/会/是 等）绝不列入此表，
+# 避免「喜欢辣」与「喜欢火锅」、「不吃肥肠」与「不吃香菜」互相取代。
+_SINGLE_VALUE_PREDICATES: frozenset[str] = frozenset(
+    {
+        "住在", "居住在", "居住地", "现居", "现住在", "定居", "定居在",
+        "搬到", "搬到了", "位于", "所在城市", "所在地", "所在学校", "所在公司", "所在部门",
+        "职业", "工作是", "职位", "职务", "头衔", "身份",
+        "就读", "就读于", "学校", "大学", "毕业于", "学历", "年级", "班级", "专业",
+        "年龄", "岁数", "生日", "出生日期", "出生年份", "出生于", "出生在",
+        "出生地", "家乡", "籍贯", "老家", "老家在",
+        "性别", "血型", "身高", "体重", "星座", "mbti",
+        "手机号", "手机号码", "电话", "电话号码", "邮箱", "电子邮箱",
+        "微信号", "qq号", "住址", "地址",
+        "姓名", "真名", "名字", "昵称", "网名", "叫",
+        "婚姻状态", "感情状态", "宠物名", "宠物名字",
+        "lives_in", "lives in", "resides_in", "location", "city",
+        "job", "occupation", "age", "birthday", "birth_date",
+        "hometown", "gender", "blood_type", "height", "weight",
+        "phone", "email", "school", "university", "major",
+        "name", "nickname",
+    }
+)
+# 用于兜底前缀匹配的单值谓语表达（按长度降序，优先匹配更具体的短语）
+_SINGLE_VALUE_TAIL_PREFIXES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "住在", "居住在", "现居", "现住在", "定居在", "定居于", "搬到了", "搬到",
+            "位于", "居住地是", "居住地为", "所在地是", "所在城市是", "所在学校是",
+            "所在公司是", "所在部门是",
+            "职业是", "职业为", "工作是", "职位是", "职务是", "头衔是", "身份是",
+            "就读于", "毕业于", "学校是", "大学是", "学历是", "年级是", "班级是", "专业是",
+            "年龄是", "岁数是", "生日是", "出生日期是", "出生年份是", "出生于", "出生在",
+            "出生地是", "家乡是", "籍贯是", "老家在", "老家是",
+            "性别是", "血型是", "身高是", "体重是", "星座是", "mbti是",
+            "手机号是", "手机号码是", "电话是", "电话号码是", "邮箱是", "电子邮箱是",
+            "微信号是", "qq号是", "住址是", "地址是",
+            "姓名是", "真名是", "名字是", "昵称是", "网名是",
+            "婚姻状态是", "感情状态是", "宠物名是", "宠物名字是",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+# 兜底短宾语共同前缀里禁止出现的动词/连词/标点，防止跨从句误杀
+_CLAUSE_BREAK_TOKENS: tuple[str, ...] = (
+    ",", "，", ";", "；", "。", "、", "而且", "并且", "但是", "但", "不过",
+    "喜欢", "爱吃", "爱喝", "不吃", "不喝", "讨厌", "害怕", "怕",
+    "不", "没", "很", "也", "还", "和", "与", "及", "并", "就",
+    "去", "看", "听", "玩", "做", "写", "买", "吃", "喝",
+)
+# 不会触发冲突仲裁的记忆类型：事件允许发生多次，残影和观察不参与事实取代
+_NON_CONFLICT_KINDS: frozenset[str] = frozenset(
+    {MemoryKind.EPISODIC.value, MemoryKind.OBSERVATION.value, MemoryKind.GIST.value}
+)
+# engine.remember() 会给这两类自动置 pinned=True（防衰减/防删除），
+# 但偏好和关系在现实里仍可能翻转，因此只有手工置顶才免疫自动冲突仲裁。
+_AUTO_PROTECTED_KINDS: frozenset[str] = frozenset(
+    {MemoryKind.PREFERENCE.value, MemoryKind.RELATION.value}
+)
+
+
+def _is_manually_pinned(mem: Memory) -> bool:
+    """区分「用户手工置顶」与「偏好/关系种类自动保护」。"""
+
+    if not mem.pinned:
+        return False
+    if bool((mem.meta or {}).get("manual_pin")):
+        return True
+    return mem.kind.value not in _AUTO_PROTECTED_KINDS
+
+
+def _normalize_predicate(predicate: str) -> str:
+    """规范化谓语用于单值互斥判断。"""
+
+    p = (predicate or "").strip().lower()
+    if len(p) >= 3 and p[-1] in ("是", "为"):
+        p = p[:-1]
+    return p
+
+
+def _is_single_value_predicate(predicate: str) -> bool:
+    """判断谓语是否属于单值互斥属性。"""
+
+    raw = (predicate or "").strip().lower()
+    return raw in _SINGLE_VALUE_PREDICATES or _normalize_predicate(raw) in _SINGLE_VALUE_PREDICATES
+
+
+def _split_predicate_polarity(predicate: str) -> tuple[bool, str]:
+    """拆分结构化谓语的否定极性与词干，例如「不喜欢」→ (True, 「喜欢」)。"""
+
+    p = (predicate or "").strip().lower()
+    for neg in ("不再", "不会", "不能", "没有", "从未", "并不", "不是", "从不", "不", "没"):
+        if p.startswith(neg) and len(p) > len(neg):
+            return True, p[len(neg):]
+    return False, p
+
+
 def _same_fact_different_tail(a: str, b: str) -> bool:
-    """两条内容像「同一件事的两个版本」。
+    """两条内容像「同一单值属性的两个版本」。
 
-    判据：**足够长的共同前缀 + 不同的结尾**。
+    判据：**共同前缀包含明确的「主语 + 单值互斥谓语」，且结尾值不同**。
 
-    「BotName住在杭州」vs「BotName住在上海」→ 前缀「BotName住在」相同，
-    结尾不同 → 是矛盾。
-
-    「Alice在做小红书账号」vs「Alice在备赛ProgrammingContest」→ 前缀只有「Alice在」，
-    太短 → 不是矛盾。
-
-    没有 subject/predicate 时，这是矛盾检测唯一的抓手。
+    - 「BotName住在杭州」vs「BotName住在上海」→ 前缀以单值谓语「住在」结尾 → 矛盾。
+    - 「BotName住在北京朝阳区」vs「BotName住在北京海淀区」→ 谓语后短宾语前缀「北京」合法 → 矛盾。
+    - 「Alice喜欢辣的食物」vs「Alice喜欢吃火锅」→ 谓语「喜欢」属多值累加 → 不矛盾。
+    - 「Alice不吃肥肠」vs「Alice不吃香菜」→ 谓语「不吃」属多值累加 → 不矛盾。
+    - 「Alice在做小红书账号」vs「Alice在备赛ProgrammingContest」→ 无单值谓语 → 不矛盾。
     """
 
     from .textutil import normalize
@@ -218,76 +326,117 @@ def _same_fact_different_tail(a: str, b: str) -> bool:
     common = 0
     while common < min(len(na), len(nb)) and na[common] == nb[common]:
         common += 1
-    # 按 UTF-8 字节判前缀长度，避免 ASCII 人名（如 "BotName"）
-    # 比中文人名（如 "许杏玖"）多占字符数导致误判矛盾。
-    # 10 字节 ≈ 3 个汉字 + 1 个动词，刚好区分"同一件事"和"同一人的不同事"。
-    common_bytes = len(na[:common].encode("utf-8"))
-    if common_bytes < 10:
-        return False
+    prefix = na[:common]
     tail_a, tail_b = na[common:], nb[common:]
-    if not tail_a or not tail_b:
+    if not tail_a or not tail_b or tail_a == tail_b:
         return False
-    return tail_a != tail_b
+
+    for pred in _SINGLE_VALUE_TAIL_PREFIXES:
+        idx = prefix.rfind(pred)
+        if idx <= 0:
+            continue
+        obj_prefix = prefix[idx + len(pred):]
+        # 情况 1：共同前缀恰好以单值谓语结尾
+        if not obj_prefix:
+            return True
+        # 情况 2：单值谓语后有一小段相同宾语前缀（如「北京朝阳区」vs「北京海淀区」）
+        if len(obj_prefix) <= 4 and not any(tok in obj_prefix for tok in _CLAUSE_BREAK_TOKENS):
+            if not any(ch in tail_a or ch in tail_b for ch in (",", "，", ";", "；", "。")):
+                return True
+    return False
 
 
-_NEGATIONS = ("不再", "不能", "不会", "不", "没", "无", "非", "别", "未")
-_TIME_FILLERS = ("目前", "当前", "现在", "已经", "曾经", "以后", "之后", "最近", "今天", "明天")
+# 避免单字「非/别/无/未」误伤「非洲/特别/无限/未来」等正常词
+_NEGATIONS = ("不再", "从未", "未曾", "并不", "不会", "不能", "不是", "没有", "从不", "不", "没")
+_FALSE_NEG_WORDS = (
+    "不错", "不少", "不断", "不管", "不仅", "不只", "不同", "不过",
+    "不愧", "不如", "不时", "差不多", "好不好", "是不是", "能不能", "要不要",
+    "不得不", "不好意思", "不客气", "不要紧", "不用谢",
+)
+_TIME_FILLERS = ("目前", "当前", "现在", "已经", "曾经", "以后", "之后", "最近", "如今", "现阶段")
+_TIME_ANCHORS = (
+    "前天", "昨天", "今天", "明天", "后天",
+    "上周", "这周", "本周", "下周",
+    "上个月", "这个月", "本月", "下个月",
+    "去年", "今年", "明年",
+)
+_MODIFIER_PREFIXES: frozenset[str] = frozenset(
+    {
+        "喜欢", "爱", "很喜欢", "超喜欢", "非常喜欢", "特别喜欢", "挺喜欢", "比较喜欢",
+        "一直", "总是", "经常", "平时", "原来", "以前", "习惯", "想要", "想",
+        "喜欢去", "爱去",
+    }
+)
 
 
-def _strip_negations(text: str) -> str:
-    """去掉否定词与时间性填充词。"""
+def _mask_false_negations(text: str) -> str:
+    """屏蔽不含否定语义的固定搭配，防止其中的「不」字误触发极性翻转。"""
 
     out = text or ""
-    for word in _TIME_FILLERS:
-        out = out.replace(word, "")
-    for word in _NEGATIONS:
+    for word in _FALSE_NEG_WORDS:
         out = out.replace(word, "")
     return out
 
 
-def _has_negation(text: str) -> bool:
-    """判断一句话里有没有否定。"""
+def _extract_time_anchors(text: str) -> frozenset[str]:
+    """提取句子中的明确时间锚点词。"""
 
-    return any(word in (text or "") for word in _NEGATIONS)
+    src = text or ""
+    return frozenset(word for word in _TIME_ANCHORS if word in src)
+
+
+def _strip_negations(text: str) -> str:
+    """去掉否定词、非否定固定词、时间填充词及尾部语气词。"""
+
+    from .textutil import normalize
+
+    out = _mask_false_negations(text)
+    for word in _TIME_FILLERS:
+        out = out.replace(word, "")
+    for word in _TIME_ANCHORS:
+        out = out.replace(word, "")
+    for word in _NEGATIONS:
+        out = out.replace(word, "")
+    out = normalize(out)
+    return out.rstrip("了呢呀吧啊哦嘛")
+
+
+def _has_negation(text: str) -> bool:
+    """判断一句话里有没有真正的否定语义。"""
+
+    masked = _mask_false_negations(text)
+    return any(word in masked for word in _NEGATIONS)
 
 
 def _polarity_conflict(a: str, b: str) -> bool:
     """同一件事，一边否定一边肯定 → 矛盾。
 
     最常见的「事实变了」：之前说「喜欢吃辣」，后来改口「现在不吃辣」。
-    这两条的 subject/predicate 未必填得一致（三元组靠模型自觉），
-    所以还得有一层**内容层面**的兜底：
-
     去掉否定词之后高度相似、且两边否定状态相反 → 认为是同一件事的两个版本。
+    若两边携带不同时间锚点（如「今天没下雨」vs「明天会下雨」），则不判矛盾。
     """
 
     from .textutil import similarity
 
     if _has_negation(a) == _has_negation(b):
         return False
+    anchors_a = _extract_time_anchors(a)
+    anchors_b = _extract_time_anchors(b)
+    if anchors_a and anchors_b and anchors_a != anchors_b:
+        return False
     stripped_a = _strip_negations(a)
     stripped_b = _strip_negations(b)
     if not stripped_a or not stripped_b:
         return False
-    # 0.68 是标定出来的：
-    # 「喜欢吃辣的食物」vs「现在不吃辣的食物了」→ 0.71（判矛盾 ✓）
-    # 「不喜欢辣」vs「喜欢麻辣烫」→ 0.57（不判矛盾 ✓，两者其实兼容）
     if similarity(stripped_a, stripped_b) >= 0.68:
         return True
-    # 短句兜底：「喜欢吃辣」vs「吃辣」——
-    # Dice 只有 0.5（差了两个字的分母），够不着 0.68。
-    # 但去掉否定后，短的那个是长的那个的**后缀**，且只差几个字，
-    # 那多半是同一件事换了说法（前面差的是「喜欢」这种修饰）。
-    #
-    # ⚠ 只认后缀、不认前缀：「喜欢辣」vs「喜欢麻辣烫」差在**宾语**上，
-    # 那是两件事，不该判矛盾。
+    # 短句兜底：「喜欢吃辣」vs「现在不吃辣」→ 去掉否定/时间词后
+    # 仅允许前置差异是明确修饰/偏好词（绝不放行「小明」等任意主语差异）。
     shorter, longer = sorted((stripped_a, stripped_b), key=len)
-    if (
-        len(shorter) >= 2
-        and 0 < len(longer) - len(shorter) <= 3
-        and longer.endswith(shorter)
-    ):
-        return True
+    if len(shorter) >= 2 and longer.endswith(shorter):
+        prefix_diff = longer[: len(longer) - len(shorter)]
+        if prefix_diff in _MODIFIER_PREFIXES:
+            return True
     return False
 
 
@@ -302,7 +451,103 @@ class MemoryStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        self._vec_cache: dict[tuple[str, tuple[str, ...], int], tuple[list[int], Any, int]] = {}
+        self._vec_cache_max = 64
+        self._dim_warned: set[tuple[str, int]] = set()
         self._migrate()
+
+    def _invalidate_vec_cache(
+        self, scope_key: Optional[str] = None, *, clear_all: bool = False
+    ) -> None:
+        """失效向量矩阵缓存。跨作用域变动或不确定归属时直接全清，杜绝脏读。"""
+
+        with self._lock:
+            if clear_all or not scope_key:
+                self._vec_cache.clear()
+                return
+            stale_keys = [k for k in self._vec_cache if k[0] == scope_key]
+            for k in stale_keys:
+                self._vec_cache.pop(k, None)
+
+    @property
+    def vec_cache_size(self) -> int:
+        with self._lock:
+            return len(self._vec_cache)
+
+    def _warn_dim_mismatch(self, recorded: str, actual_dim: int, skipped: int) -> None:
+        """对嵌入维度不匹配发去重告警，提示运行 reembed_all。"""
+
+        tag = (recorded or "unknown", int(actual_dim))
+        if tag in self._dim_warned:
+            return
+        self._dim_warned.add(tag)
+        _LOG.warning(
+            "memfade 向量维度不匹配（已记录=%s，当前查询=%d，跳过=%d 条）；"
+            "若已更换嵌入模型，请执行 reembed_all() 重建向量。",
+            recorded or "未记录",
+            actual_dim,
+            skipped,
+        )
+
+    def embedding_signature(self) -> dict[str, Any]:
+        """读取库中记录的嵌入模型与维度元数据。"""
+
+        raw_dim = self.get_meta("embedding_dim")
+        try:
+            dim = int(raw_dim) if raw_dim else 0
+        except (TypeError, ValueError):
+            dim = 0
+        return {
+            "model": self.get_meta("embedding_model") or "",
+            "dim": dim,
+        }
+
+    def count_mismatched_embedding(self, expected_dim: int) -> int:
+        """统计字节长度与预期维度不符的脏向量行数。"""
+
+        if expected_dim <= 0:
+            return 0
+        expected_bytes = int(expected_dim) * 4
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL AND length(embedding) != ?",
+                (expected_bytes,),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def clear_embeddings(
+        self,
+        *,
+        scope_key: Optional[str] = None,
+        new_model: str = "",
+        new_dim: int = 0,
+    ) -> int:
+        """清空向量并按需更新模型/维度元数据（重嵌专用）。"""
+
+        with self._lock:
+            if scope_key:
+                cur = self._conn.execute(
+                    "UPDATE memories SET embedding=NULL WHERE scope_key=?",
+                    (scope_key,),
+                )
+            else:
+                cur = self._conn.execute("UPDATE memories SET embedding=NULL")
+            if new_model:
+                self._conn.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES ('embedding_model', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(new_model),),
+                )
+            if new_dim > 0:
+                self._conn.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES ('embedding_dim', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(int(new_dim)),),
+                )
+            self._conn.commit()
+        self._dim_warned.clear()
+        self._invalidate_vec_cache(clear_all=True)
+        return int(cur.rowcount or 0)
 
     # ------------------------------------------------------------------ #
     # 基础设施
@@ -347,6 +592,26 @@ class MemoryStore:
                 # 已经有默认值/非空约束的列加不了——那就让调用方按老结构跑
                 pass
 
+    def get_meta(self, key: str) -> Optional[str]:
+        """读取 schema_meta 键值对。"""
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key=?", (str(key),)
+            ).fetchone()
+        return str(row[0]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        """写入 schema_meta 键值对。"""
+
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(key), str(value)),
+            )
+            self._conn.commit()
+
     @property
     def has_fts(self) -> bool:
         try:
@@ -381,9 +646,9 @@ class MemoryStore:
                 INSERT INTO memories (
                     scope_key, kind, content, summary, importance, strength, anchor_at, status,
                     created_at, updated_at, last_recalled_at, recall_count, pinned, cross_scope,
-                    subject, predicate, object, source, superseded_by, content_hash, fts_tokens,
-                    meta, embedding
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    subject, predicate, object, source, superseded_by, valid_from, valid_to,
+                    content_hash, fts_tokens, meta, embedding
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     memory.scope_key,
@@ -405,6 +670,8 @@ class MemoryStore:
                     memory.object,
                     memory.source,
                     memory.superseded_by,
+                    memory.valid_from,
+                    memory.valid_to,
                     memory.content_hash,
                     fts_tokens,
                     json.dumps(memory.meta, ensure_ascii=False),
@@ -413,6 +680,9 @@ class MemoryStore:
             )
             self._conn.commit()
             memory.id = int(cur.lastrowid or 0)
+            self._invalidate_vec_cache(
+                memory.scope_key, clear_all=bool(memory.cross_scope)
+            )
             return memory.id
 
     def update(self, memory: Memory, fts_tokens: str = "") -> None:
@@ -436,7 +706,7 @@ class MemoryStore:
                     scope_key=?, kind=?, content=?, summary=?, importance=?, strength=?, anchor_at=?,
                     status=?, created_at=?, updated_at=?, last_recalled_at=?, recall_count=?, pinned=?,
                     cross_scope=?, subject=?, predicate=?, object=?, source=?, superseded_by=?,
-                    content_hash=?, fts_tokens=?, meta=?, embedding=?
+                    valid_from=?, valid_to=?, content_hash=?, fts_tokens=?, meta=?, embedding=?
                 WHERE id=?
                 """,
                 (
@@ -459,6 +729,8 @@ class MemoryStore:
                     memory.object,
                     memory.source,
                     memory.superseded_by,
+                    memory.valid_from,
+                    memory.valid_to,
                     memory.content_hash,
                     fts_tokens,
                     json.dumps(memory.meta, ensure_ascii=False),
@@ -467,14 +739,146 @@ class MemoryStore:
                 ),
             )
             self._conn.commit()
+            self._invalidate_vec_cache(clear_all=True)
 
-    def delete(self, memory_id: int) -> bool:
-        """物理删除。归档不等于删除——只有显式清理才会走到这里。"""
+    def delete(self, memory_id: int, *, cascade_observations: bool = True) -> bool:
+        """物理删除。默认级联通知引用该条目的观察结论待复核。"""
 
+        target = self.get(int(memory_id)) if cascade_observations else None
         with self._lock:
             cur = self._conn.execute("DELETE FROM memories WHERE id=?", (int(memory_id),))
             self._conn.commit()
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            self._invalidate_vec_cache(
+                target.scope_key if target is not None else None,
+                clear_all=(target is None or bool(target.cross_scope)),
+            )
+        if deleted and target is not None and target.kind != MemoryKind.OBSERVATION:
+            self.invalidate_derived_observations(
+                target.scope_key, int(memory_id), reason="deleted"
+            )
+        return deleted
+
+    def relink_derived_source(self, scope_key: str, old_id: int, new_id: int) -> int:
+        """去重合并时，将观察佐证链里的 ``old_id`` 重映射为 ``new_id``，避免误标失效。"""
+
+        old_int, new_int = int(old_id), int(new_id)
+        if old_int == new_int:
+            return 0
+        observations = self.iter_owned_scope(
+            scope_key,
+            statuses=("active", "fading", "gisted"),
+            kinds=[MemoryKind.OBSERVATION.value],
+            limit=500,
+        )
+        updated_count = 0
+        now = time.time()
+        for obs in observations:
+            meta = dict(obs.meta or {})
+            derived = meta.get("derived_from")
+            if not isinstance(derived, list):
+                continue
+            int_ids: list[int] = []
+            changed = False
+            seen: set[int] = set()
+            for item in derived:
+                try:
+                    sid = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if sid == old_int:
+                    sid = new_int
+                    changed = True
+                if sid not in seen:
+                    seen.add(sid)
+                    int_ids.append(sid)
+            if not changed:
+                continue
+            int_ids.sort()
+            meta["derived_from"] = int_ids
+            obs.meta = meta
+            obs.updated_at = now
+            self.update(obs)
+            updated_count += 1
+        return updated_count
+
+    def invalidate_derived_observations(
+        self,
+        scope_key: str,
+        source_id: int,
+        *,
+        reason: str = "changed",
+        replaced_by: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> int:
+        """当源记忆被删/归档/修改/取代时，级联标记依赖它的观察结论待复核并适度降权。
+
+        - 不物理删除观察（保留证据链可审计）；
+        - 剩 <2 条未变动有效源时，非手工置顶的观察降至 ``FADING``（strength<=0.45）；
+        - 仍剩 >=2 条时，保留原档位并温和降权（strength<=0.65），等待下轮 reflect 重算。
+        """
+
+        sid_int = int(source_id)
+        ts = float(now if now is not None else time.time())
+        observations = self.iter_owned_scope(
+            scope_key,
+            statuses=("active", "fading", "gisted"),
+            kinds=[MemoryKind.OBSERVATION.value],
+            limit=500,
+        )
+        affected = 0
+        for obs in observations:
+            if obs.id == sid_int:
+                continue
+            meta = dict(obs.meta or {})
+            raw_derived = meta.get("derived_from")
+            if not isinstance(raw_derived, list):
+                continue
+            derived_ids: list[int] = []
+            for item in raw_derived:
+                try:
+                    derived_ids.append(int(item))
+                except (TypeError, ValueError):
+                    continue
+            if sid_int not in derived_ids:
+                continue
+
+            stale_set: set[int] = set()
+            for item in meta.get("stale_sources") or []:
+                try:
+                    stale_set.add(int(item))
+                except (TypeError, ValueError):
+                    continue
+            stale_set.add(sid_int)
+            meta["stale_sources"] = sorted(stale_set)
+            meta["needs_review"] = True
+            meta["review_reason"] = str(reason)
+            if replaced_by is not None:
+                rep_map = dict(meta.get("stale_replaced_by") or {})
+                rep_map[str(sid_int)] = int(replaced_by)
+                meta["stale_replaced_by"] = rep_map
+
+            # 统计剩余仍处于 active/fading 且未标记为变动的有效源数
+            remaining_ids = [i for i in derived_ids if i not in stale_set]
+            alive_count = 0
+            if remaining_ids:
+                for src in self.get_many(remaining_ids):
+                    if src.status in (MemoryStatus.ACTIVE, MemoryStatus.FADING):
+                        alive_count += 1
+
+            obs.meta = meta
+            obs.updated_at = ts
+            if not _is_manually_pinned(obs):
+                if alive_count < 2:
+                    obs.strength = min(float(obs.strength), 0.45)
+                    if obs.status is MemoryStatus.ACTIVE:
+                        obs.status = MemoryStatus.FADING
+                else:
+                    obs.strength = min(float(obs.strength), 0.65)
+            self.update(obs)
+            affected += 1
+        return affected
 
     # ------------------------------------------------------------------ #
     # 读取
@@ -686,6 +1090,7 @@ class MemoryStore:
             )
             self._conn.execute("DELETE FROM memories WHERE scope_key = ?", (scope_key,))
             self._conn.commit()
+        self._invalidate_vec_cache(clear_all=True)
         return count
     def search_substring(
         self,
@@ -849,53 +1254,81 @@ class MemoryStore:
 
         if not vector:
             return []
-        clauses = [
-            "(scope_key=? OR cross_scope=1)",
-            "status NOT IN ('archived','superseded')",
-            "embedding IS NOT NULL",
-        ]
-        params: list[Any] = [scope_key]
-        if kinds:
-            clauses.append("kind IN (" + ",".join("?" * len(kinds)) + ")")
-            params.extend(kinds)
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT id, embedding FROM memories WHERE {' AND '.join(clauses)}", params
-            ).fetchall()
-        if not rows:
-            return []
+        query_dim = len(vector)
+        kinds_key = tuple(sorted(str(k) for k in kinds)) if kinds else ()
+        cache_key = (scope_key, kinds_key, query_dim)
 
-        query_vec = list(vector)
-        scored: list[tuple[float, int]] = []
-        if _np is not None:
-            mat = _np.zeros((len(rows), len(query_vec)), dtype="float32")
-            keep: list[int] = []
-            for i, row in enumerate(rows):
-                vec = unpack_vector(row["embedding"])
-                if vec and len(vec) == len(query_vec):
-                    mat[i] = _np.asarray(vec, dtype="float32")
-                    keep.append(i)
-            if not keep:
-                # 维度全对不上（换过嵌入模型？）：这一条通道整个没有结果。
-                # ⚠ 早先把维度不符的行留在结果里，它们的相似度是 0，
-                # 再被「按最大值归一化」一放大，全部变成 1.0——
-                # 等于每条记忆都自称「完全相关」。
-                return []
-            q = _np.asarray(query_vec, dtype="float32")
-            sub = mat[keep]
-            norms = _np.linalg.norm(sub, axis=1) * (float(_np.linalg.norm(q)) or 1.0)
-            norms[norms == 0] = 1.0
-            sims = (sub @ q) / norms
-            scored = [(float(s), int(rows[i]["id"])) for i, s in zip(keep, sims)]
-        else:
-            qnorm = math.sqrt(sum(v * v for v in query_vec)) or 1.0
+        with self._lock:
+            cached = self._vec_cache.get(cache_key)
+        if cached is None:
+            clauses = [
+                "(scope_key=? OR cross_scope=1)",
+                "status NOT IN ('archived','superseded')",
+                "embedding IS NOT NULL",
+            ]
+            params: list[Any] = [scope_key]
+            if kinds_key:
+                clauses.append("kind IN (" + ",".join("?" * len(kinds_key)) + ")")
+                params.extend(kinds_key)
+            with self._lock:
+                rows = self._conn.execute(
+                    f"SELECT id, embedding FROM memories WHERE {' AND '.join(clauses)}", params
+                ).fetchall()
+            row_ids: list[int] = []
+            vecs: list[list[float]] = []
+            skipped = 0
             for row in rows:
                 vec = unpack_vector(row["embedding"])
-                if not vec or len(vec) != len(query_vec):
-                    continue
-                dot = sum(a * b for a, b in zip(vec, query_vec))
-                vnorm = math.sqrt(sum(v * v for v in vec)) or 1.0
-                scored.append((dot / (vnorm * qnorm), int(row["id"])))
+                if vec and len(vec) == query_dim:
+                    row_ids.append(int(row["id"]))
+                    vecs.append(vec)
+                elif vec:
+                    skipped += 1
+            if skipped > 0:
+                sig = self.embedding_signature()
+                self._warn_dim_mismatch(
+                    f"{sig['model']}:{sig['dim']}" if sig["model"] else str(sig["dim"]),
+                    query_dim,
+                    skipped,
+                )
+            if _np is not None and vecs:
+                mat = _np.asarray(vecs, dtype="float32")
+                row_norms = _np.linalg.norm(mat, axis=1, keepdims=True)
+                row_norms[row_norms == 0] = 1.0
+                mat = mat / row_norms
+                cached = (row_ids, mat, skipped)
+            elif vecs:
+                unit_vecs: list[list[float]] = []
+                for vec in vecs:
+                    vnorm = math.sqrt(sum(v * v for v in vec)) or 1.0
+                    unit_vecs.append([v / vnorm for v in vec])
+                cached = (row_ids, unit_vecs, skipped)
+            else:
+                cached = ([], None, skipped)
+            with self._lock:
+                if len(self._vec_cache) >= self._vec_cache_max:
+                    oldest_key = next(iter(self._vec_cache))
+                    self._vec_cache.pop(oldest_key, None)
+                self._vec_cache[cache_key] = cached
+
+        row_ids, mat_or_vecs, _skipped = cached
+        if not row_ids or mat_or_vecs is None:
+            return []
+
+        if _np is not None:
+            q = _np.asarray(list(vector), dtype="float32")
+            qnorm = float(_np.linalg.norm(q))
+            if qnorm == 0.0:
+                return []
+            sims = mat_or_vecs @ (q / qnorm)
+            scored = [(float(s), mid) for mid, s in zip(row_ids, sims)]
+        else:
+            qnorm = math.sqrt(sum(v * v for v in vector)) or 1.0
+            q_unit = [float(v) / qnorm for v in vector]
+            scored = [
+                (sum(a * b for a, b in zip(vec, q_unit)), mid)
+                for mid, vec in zip(row_ids, mat_or_vecs)
+            ]
         if not scored:
             return []
         if min_gap > 0:
@@ -936,13 +1369,38 @@ class MemoryStore:
         # 越新分越高（线性映射到 (0,1]）
         return [(mid, (i + 1) / len(ids)) for i, mid in enumerate(ids)]
 
-    def set_embedding(self, memory_id: int, vector: Sequence[float]) -> None:
+    def set_embedding(
+        self, memory_id: int, vector: Sequence[float], *, model: str = ""
+    ) -> None:
+        vec_list = list(vector)
+        actual_dim = len(vec_list)
+        if actual_dim <= 0:
+            return
         with self._lock:
             self._conn.execute(
                 "UPDATE memories SET embedding=? WHERE id=?",
-                (pack_vector(vector), int(memory_id)),
+                (pack_vector(vec_list), int(memory_id)),
             )
+            recorded_dim_raw = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key='embedding_dim'"
+            ).fetchone()
+            recorded_dim = int(recorded_dim_raw[0]) if recorded_dim_raw and recorded_dim_raw[0] else 0
+            if recorded_dim == 0:
+                self._conn.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES ('embedding_dim', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(actual_dim),),
+                )
+                if model:
+                    self._conn.execute(
+                        "INSERT INTO schema_meta(key, value) VALUES ('embedding_model', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (str(model),),
+                    )
+            elif recorded_dim != actual_dim:
+                self._warn_dim_mismatch(str(recorded_dim), actual_dim, 1)
             self._conn.commit()
+        self._invalidate_vec_cache(clear_all=True)
 
     def list_without_embedding(self, limit: int = 200) -> list:
         """还没向量的记忆（补向量用）。"""
@@ -965,56 +1423,136 @@ class MemoryStore:
         return int(row[0]) if row else 0
 
     def find_conflicts(self, scope_key: str, *, limit: int = 500) -> list[tuple[Memory, Memory]]:
-        """找出互相矛盾的记忆对。
+        """找出互相矛盾的记忆对 ``(older, newer)``。
 
-        两条路：
+        设计原则——宁可漏掉模糊疑似冲突，也绝不误杀多值偏好、事件或置顶记忆：
 
-        1. **结构化**——同 ``(subject, predicate)`` 但 ``object`` 不同
-           （「他住在北京」后来变成「他住在上海」）；
-        2. **兜底**——内容有足够长的共同前缀、但结尾不同。
-           模型没填 subject/predicate 时也能抓到
-           （「BotName住在杭州」vs「BotName住在上海」）。
+        1. **排除项**：跳过 ``episodic``（多次事件并存）、``observation``（走佐证级联）
+           与 ``gist``；置顶记忆（``pinned=True``）绝不作为被取代方。
+        2. **结构化单值互斥**：仅对单值谓语（住在/职业/生日/学校/身高……）
+           在同 ``(subject, predicate)`` 下比较不同 ``object``。
+        3. **结构化极性互反**：即使是多值谓语（喜欢/不喜欢、吃/不吃），
+           同 ``(subject, 谓语词干, object)`` 且极性相反也判为矛盾。
+        4. **内容兜底**：当至少一方缺完整结构化三元组时，
+           检查是否匹配「主语+单值谓语+不同值」或「严格极性翻转」。
         """
 
-        rows = self.iter_owned_scope(scope_key, statuses=("active", "fading"), limit=limit)
-        buckets: dict[tuple[str, str], list[Memory]] = {}
-        for mem in rows:
-            if not mem.subject or not mem.predicate:
-                continue
-            buckets.setdefault((mem.subject, mem.predicate), []).append(mem)
+        raw_rows = self.iter_owned_scope(scope_key, statuses=("active", "fading"), limit=limit)
+        rows = [m for m in raw_rows if m.kind.value not in _NON_CONFLICT_KINDS]
+        rows.sort(key=lambda m: (m.created_at, m.id))
+
         pairs: list[tuple[Memory, Memory]] = []
-        for group in buckets.values():
+        older_seen: set[int] = set()
+
+        def _record(older: Memory, newer: Memory) -> None:
+            if older.id == newer.id or _is_manually_pinned(older) or older.id in older_seen:
+                return
+            pairs.append((older, newer))
+            older_seen.add(older.id)
+
+        # 1. 结构化单值互斥
+        sv_buckets: dict[tuple[str, str], list[Memory]] = {}
+        # 2. 结构化极性互反（多值谓语如「喜欢」vs「不喜欢」）
+        pol_buckets: dict[tuple[str, str, str], list[Memory]] = {}
+        for mem in rows:
+            subj = (mem.subject or "").strip().lower()
+            pred = (mem.predicate or "").strip()
+            obj = (mem.object or "").strip().lower()
+            if not subj or not pred or not obj:
+                continue
+            if _is_single_value_predicate(pred):
+                sv_buckets.setdefault((subj, _normalize_predicate(pred)), []).append(mem)
+            _, stem = _split_predicate_polarity(pred)
+            if stem:
+                pol_buckets.setdefault((subj, stem, obj), []).append(mem)
+
+        for group in sv_buckets.values():
             if len(group) < 2:
                 continue
-            group.sort(key=lambda m: m.created_at)
+            group.sort(key=lambda m: (m.created_at, m.id))
             for i in range(len(group) - 1):
                 older, newer = group[i], group[i + 1]
-                if older.object and newer.object and older.object != newer.object:
-                    pairs.append((older, newer))
-        # 兜底：结构化对没覆盖到的，按内容前缀再扫一遍
-        seen = {(a.id, b.id) for a, b in pairs}
+                if older.object.strip().lower() != newer.object.strip().lower():
+                    _record(older, newer)
+
+        for group in pol_buckets.values():
+            if len(group) < 2:
+                continue
+            group.sort(key=lambda m: (m.created_at, m.id))
+            for i in range(len(group)):
+                for j in range(i + 1, len(group)):
+                    older, newer = group[i], group[j]
+                    neg_a, _ = _split_predicate_polarity(older.predicate)
+                    neg_b, _ = _split_predicate_polarity(newer.predicate)
+                    if neg_a != neg_b:
+                        _record(older, newer)
+                        break
+
+        # 3. 兜底：至少一方缺完整结构化三元组时按内容规则再扫一遍
         for i in range(len(rows)):
+            older = rows[i]
+            if _is_manually_pinned(older) or older.id in older_seen:
+                continue
+            older_has_sp = bool((older.subject or "").strip() and (older.predicate or "").strip())
             for j in range(i + 1, len(rows)):
-                a, b = rows[i], rows[j]
-                key = (a.id, b.id)
-                if key in seen:
-                    continue
-                if a.subject and a.predicate:
-                    continue  # 已经有结构化字段，走结构化那条路
-                if _same_fact_different_tail(a.content, b.content) or _polarity_conflict(
-                    a.content, b.content
+                newer = rows[j]
+                newer_has_sp = bool((newer.subject or "").strip() and (newer.predicate or "").strip())
+                if older_has_sp and newer_has_sp:
+                    continue  # 双方都已具备结构化字段，走上面的结构化判定
+                if _same_fact_different_tail(older.content, newer.content) or _polarity_conflict(
+                    older.content, newer.content
                 ):
-                    pairs.append((a, b))
-                    seen.add(key)
+                    _record(older, newer)
+                    break
         return pairs
 
-    def mark_superseded(self, memory_id: int, superseded_by: int) -> None:
-        """标记为被取代。原文保留做证据链，只是不再召回。"""
+    def mark_superseded(
+        self,
+        memory_id: int,
+        superseded_by: int,
+        *,
+        respect_manual_pin: bool = False,
+        valid_to: Optional[float] = None,
+    ) -> bool:
+        """标记为被取代。原文保留做证据链，自动填入 ``valid_to`` 并级联提醒观察待复核。"""
+
+        current = self.get(int(memory_id))
+        if current is None:
+            return False
+        if respect_manual_pin and _is_manually_pinned(current):
+            return False
+        ts = time.time()
+        end_ts = valid_to
+        if end_ts is None and current.valid_to is None:
+            newer = self.get(int(superseded_by))
+            end_ts = newer.created_at if (newer is not None and newer.created_at) else ts
+        elif end_ts is None:
+            end_ts = current.valid_to
 
         with self._lock:
-            self._conn.execute(
-                "UPDATE memories SET status=?, superseded_by=?, updated_at=? WHERE id=?",
-                (MemoryStatus.SUPERSEDED.value, int(superseded_by), time.time(), int(memory_id)),
+            cur = self._conn.execute(
+                "UPDATE memories SET status=?, superseded_by=?, valid_to=?, updated_at=? WHERE id=?",
+                (
+                    MemoryStatus.SUPERSEDED.value,
+                    int(superseded_by),
+                    end_ts,
+                    ts,
+                    int(memory_id),
+                ),
             )
             self._conn.commit()
+            ok = cur.rowcount > 0
+        if ok:
+            self._invalidate_vec_cache(
+                current.scope_key, clear_all=bool(current.cross_scope)
+            )
+        if ok and current.kind != MemoryKind.OBSERVATION:
+            self.invalidate_derived_observations(
+                current.scope_key,
+                int(memory_id),
+                reason="superseded",
+                replaced_by=int(superseded_by),
+                now=ts,
+            )
+        return ok
 

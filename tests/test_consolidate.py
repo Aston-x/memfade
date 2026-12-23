@@ -317,3 +317,230 @@ class TestConsolidation(unittest.IsolatedAsyncioTestCase):
         report = await self.engine.consolidate(SCOPE)
         self.assertGreaterEqual(report.status_changed, 1, "换档的条数应该被统计到")
         self.assertEqual(self.engine.store.get(mem.id).status, MemoryStatus.FADING)
+
+    async def test_multivalue_preferences_not_superseded(self):
+        """多值偏好（结构化与无结构化）绝不能互相误杀。"""
+
+        m1 = self.engine.remember(
+            MemoryDraft(
+                content="Alice喜欢辣的食物",
+                kind=MemoryKind.PREFERENCE,
+                importance=0.8,
+                subject="Alice",
+                predicate="喜欢",
+                object="辣的食物",
+            ),
+            SCOPE,
+        )
+        m2 = self.engine.remember(
+            MemoryDraft(
+                content="Alice喜欢吃火锅",
+                kind=MemoryKind.PREFERENCE,
+                importance=0.8,
+                subject="Alice",
+                predicate="喜欢",
+                object="火锅",
+            ),
+            SCOPE,
+        )
+        m3 = self.engine.remember(
+            MemoryDraft(content="Alice不吃肥肠", kind=MemoryKind.PREFERENCE, importance=0.8),
+            SCOPE,
+        )
+        m4 = self.engine.remember(
+            MemoryDraft(content="Alice不吃香菜", kind=MemoryKind.PREFERENCE, importance=0.8),
+            SCOPE,
+        )
+        report = await self.engine.consolidate(SCOPE)
+        self.assertEqual(report.superseded, 0, "多值偏好不该互判矛盾")
+        for m in (m1, m2, m3, m4):
+            self.assertEqual(self.engine.store.get(m.id).status, MemoryStatus.ACTIVE)
+
+    async def test_structured_polarity_flip_supersedes(self):
+        """同主语、同宾语但结构化谓语极性互反（「喜欢」vs「不喜欢」）应正确取代。"""
+
+        old = self.engine.remember(
+            MemoryDraft(
+                content="Alice喜欢香菜",
+                kind=MemoryKind.PREFERENCE,
+                importance=0.8,
+                subject="Alice",
+                predicate="喜欢",
+                object="香菜",
+            ),
+            SCOPE,
+        )
+        new = self.engine.remember(
+            MemoryDraft(
+                content="Alice不喜欢香菜",
+                kind=MemoryKind.PREFERENCE,
+                importance=0.8,
+                subject="Alice",
+                predicate="不喜欢",
+                object="香菜",
+            ),
+            SCOPE,
+        )
+        report = await self.engine.consolidate(SCOPE)
+        self.assertEqual(report.superseded, 1)
+        self.assertEqual(self.engine.store.get(old.id).status, MemoryStatus.SUPERSEDED)
+        self.assertEqual(self.engine.store.get(new.id).status, MemoryStatus.ACTIVE)
+
+    async def test_single_value_shared_object_prefix_conflicts(self):
+        """单值谓语带相同短宾语前缀（「北京朝阳区」vs「北京海淀区」）仍能检出矛盾。"""
+
+        old = self.engine.remember(
+            MemoryDraft(content="BotName住在北京朝阳区", kind=MemoryKind.SEMANTIC, importance=0.85),
+            SCOPE,
+        )
+        new = self.engine.remember(
+            MemoryDraft(content="BotName住在北京海淀区", kind=MemoryKind.SEMANTIC, importance=0.85),
+            SCOPE,
+        )
+        report = await self.engine.consolidate(SCOPE)
+        self.assertEqual(report.superseded, 1)
+        self.assertEqual(self.engine.store.get(old.id).status, MemoryStatus.SUPERSEDED)
+        self.assertEqual(self.engine.store.get(new.id).status, MemoryStatus.ACTIVE)
+
+    async def test_one_sided_structured_still_catches_conflict(self):
+        """只有一边填了三元组时，兜底分支仍要捕获真正的单值矛盾。"""
+
+        old = self.engine.remember(
+            MemoryDraft(
+                content="BotName住在杭州",
+                kind=MemoryKind.SEMANTIC,
+                importance=0.85,
+                subject="BotName",
+                predicate="住在",
+                object="杭州",
+            ),
+            SCOPE,
+        )
+        new = self.engine.remember(
+            MemoryDraft(content="BotName住在上海", kind=MemoryKind.SEMANTIC, importance=0.85),
+            SCOPE,
+        )
+        report = await self.engine.consolidate(SCOPE)
+        self.assertEqual(report.superseded, 1)
+        self.assertEqual(self.engine.store.get(old.id).status, MemoryStatus.SUPERSEDED)
+        self.assertEqual(self.engine.store.get(new.id).status, MemoryStatus.ACTIVE)
+
+    async def test_pinned_and_observation_and_episodic_not_superseded(self):
+        """置顶记忆、观察结论和事件类记忆绝不被冲突仲裁取代。"""
+
+        pinned = self.engine.remember(
+            MemoryDraft(
+                content="BotName住在北京",
+                kind=MemoryKind.SEMANTIC,
+                importance=0.9,
+                subject="BotName",
+                predicate="住在",
+                object="北京",
+            ),
+            SCOPE,
+        )
+        self.engine.pin(pinned.id)
+        self.engine.remember(
+            MemoryDraft(
+                content="BotName住在上海",
+                kind=MemoryKind.SEMANTIC,
+                importance=0.9,
+                subject="BotName",
+                predicate="住在",
+                object="上海",
+            ),
+            SCOPE,
+        )
+        manual_pref = self.engine.remember(
+            MemoryDraft(
+                content="Alice喜欢抹茶",
+                kind=MemoryKind.PREFERENCE,
+                importance=0.9,
+                subject="Alice",
+                predicate="喜欢",
+                object="抹茶",
+            ),
+            SCOPE,
+        )
+        self.engine.pin(manual_pref.id)
+        self.engine.remember(
+            MemoryDraft(
+                content="Alice不喜欢抹茶",
+                kind=MemoryKind.PREFERENCE,
+                importance=0.9,
+                subject="Alice",
+                predicate="不喜欢",
+                object="抹茶",
+            ),
+            SCOPE,
+        )
+        obs1 = self.engine.remember(
+            MemoryDraft(content="BotName住在深圳", kind=MemoryKind.OBSERVATION, importance=0.85),
+            SCOPE,
+        )
+        ep1 = self.engine.remember(
+            MemoryDraft(
+                content="Alice吃了拉面",
+                kind=MemoryKind.EPISODIC,
+                importance=0.5,
+                subject="Alice",
+                predicate="住在",
+                object="拉面",
+            ),
+            SCOPE,
+        )
+        ep2 = self.engine.remember(
+            MemoryDraft(
+                content="Alice吃了火锅",
+                kind=MemoryKind.EPISODIC,
+                importance=0.5,
+                subject="Alice",
+                predicate="住在",
+                object="火锅",
+            ),
+            SCOPE,
+        )
+        report = await self.engine.consolidate(SCOPE)
+        self.assertEqual(report.superseded, 0)
+        self.assertEqual(self.engine.store.get(pinned.id).status, MemoryStatus.ACTIVE)
+        self.assertEqual(self.engine.store.get(manual_pref.id).status, MemoryStatus.ACTIVE)
+        self.assertEqual(self.engine.store.get(obs1.id).status, MemoryStatus.ACTIVE)
+        self.assertEqual(self.engine.store.get(ep1.id).status, MemoryStatus.ACTIVE)
+        self.assertEqual(self.engine.store.get(ep2.id).status, MemoryStatus.ACTIVE)
+
+    def test_false_negations_and_time_anchors_and_subjects_safe(self):
+        """「特别/非洲/无线/未来」、不同时间锚点、不同主语均不误判极性冲突。"""
+
+        from memfade.dedup import is_near_duplicate
+        from memfade.store import _polarity_conflict
+        from memfade.types import Memory
+
+        for a, b in (
+            ("Alice特别喜欢猫", "Alice喜欢猫"),
+            ("Alice喜欢非洲音乐", "Alice喜欢亚洲音乐"),
+            ("Alice买了无线耳机", "Alice买了有线耳机"),
+            ("今天没下雨", "明天会下雨"),
+            ("吃辣", "小明不吃辣"),
+        ):
+            self.assertFalse(_polarity_conflict(a, b), "%s vs %s 不该误判极性冲突" % (a, b))
+
+        def _mem(mid: int, text: str) -> Memory:
+            return Memory(
+                id=mid,
+                scope_key=SCOPE.key(),
+                kind=MemoryKind.SEMANTIC,
+                content=text,
+                importance=0.8,
+                strength=1.0,
+                anchor_at=time.time(),
+                status=MemoryStatus.ACTIVE,
+            )
+
+        self.assertFalse(
+            is_near_duplicate(_mem(1, "用户目前住在北京海淀区从事研发工作"), _mem(2, "用户目前不住在北京海淀区从事研发工作"), 0.8),
+            "极性相反的长句绝不该判为重复",
+        )
+        self.assertFalse(
+            is_near_duplicate(_mem(1, "Alice银行卡余额目前还有300元"), _mem(2, "Alice银行卡余额目前还有500元"), 0.8),
+            "核心数字不同的长句绝不该判为重复",
+        )

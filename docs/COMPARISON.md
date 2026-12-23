@@ -48,11 +48,10 @@ memfade 不是"最大的记忆库"，是"最省心的记忆插件"。这两件�
 但代价是一套图数据库 + LLM 实体抽取流水线——
 对一个"装个插件就跑"的 QQ 机器人，这个部署门槛是劝退级的。
 
-**Hindsight 的"背景巩固"和"记忆自省"是 memfade 最该学的两件事。**
+**Hindsight 的"背景巩固"和"记忆自省"是 memfade 最值得对照的能力。**
 它的巩固任务在后台把一批记忆归纳成更高层的认知，**且每条结论都带证据原话与佐证计数**
-——"这个结论是从哪几条推出来的"是可查的。memfade 现在只压单条摘要（GISTED），
-没有"从多条归纳出一条结论"的能力，更没有佐证链。
-它也提供 MCP 端点，接入面比 memfade 宽。
+——"这个结论是从哪几条推出来的"是可查的。memfade 在 `0.4.2` 已补齐观察归纳（`reflect`）与 `derived_from` 佐证链（含源 ID 白名单校验、增量指纹防重复调用、观察去重与自动补算向量）；
+但它还提供 MCP 端点，接入面比 memfade 宽，且 memfade 尚未实现源记忆删改时的观察级联失效。
 
 **OpenMemory 是理念上最接近 memfade 的方案**：
 自适应衰减、共激活强化、可解释的召回轨迹——这三条 memfade 都有对应的设计。
@@ -148,8 +147,7 @@ MaiBot 上游曾经自带 **A_Memorix**（136 文件 / 2.9MB，
    详见 `ARCHITECTURE.md`「观察归纳（reflect）」章节。
 3. **没有服务化与鉴权。** 多用户 SaaS 场景直接出局。
 4. **没有重排模型。** 召回靠向量 + 关键词融合打分，没有 cross-encoder rerank。
-5. **没有公开基准。** memfade 有 `bench_decay` / `bench_memory_quality`，
-   但**没有跑过 LoCoMo / LongMemEval / memorylens-bench**，
+5. **离线评测。** memfade 既有 `bench_decay` / `bench_memory_quality`，也在 `0.4.3` 补齐了纯离线确定性评测 `scripts/eval_memory.py`（覆盖多值偏好共存、冲突仲裁、保护零误杀、观察归纳与级联失效、有效期分流、会话隔离、淡化梯度、向量缓存加速比，8/8 通过）；但**尚未跑过 LoCoMo / LongMemEval / memorylens-bench** 等公开第三方基准，
    所以"记忆质量比 X 好"这类话目前没有第三方可核对的依据。
    （Hindsight 自报 LongMemEval 91.4%、ZEP 平台自报 LoCoMo 94.7%——
    **厂商自报分数**只能当参考，不能当结论。）

@@ -64,7 +64,16 @@ class TestStoreMigration(unittest.TestCase):
             try:
                 cols = {row[1] for row in store._conn.execute("PRAGMA table_info(memories)")}
                 self.assertIn("embedding", cols, "新列没有补上")
+                self.assertIn("valid_from", cols, "valid_from 列没有补上")
+                self.assertIn("valid_to", cols, "valid_to 列没有补上")
                 self.assertIn("source", cols)
+                tables = {
+                    row[0]
+                    for row in store._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                self.assertIn("schema_meta", tables, "schema_meta 表未创建")
                 rows = store._conn.execute("SELECT content FROM memories").fetchall()
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0][0], "老版本留下的一条记忆")

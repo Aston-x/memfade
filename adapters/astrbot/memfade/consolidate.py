@@ -19,16 +19,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass, field, replace
-from typing import Optional
+from typing import Awaitable, Callable, Optional, Sequence
 
 from .config import MemFadeConfig
 from .decay import DEFAULT_POLICY, FadePolicy, effective_strength, resolve_status
 from .dedup import choose_survivor, find_duplicates, merge_memories
 from .extract import MemoryExtractor
 from .store import MemoryStore
-from .textutil import fts_text
+from .textutil import fts_text, similarity
 from .types import Memory, MemoryStatus
 from .types import MemoryDraft, MemoryKind
 from .types import Scope
@@ -119,11 +120,13 @@ class ConsolidationService:
         config: Optional[MemFadeConfig] = None,
         policy: Optional[FadePolicy] = None,
         extractor: Optional[MemoryExtractor] = None,
+        embed_fn: Optional[Callable[[Sequence[Memory]], Awaitable[int]]] = None,
     ) -> None:
         self.store = store
         self.config = config or MemFadeConfig()
         self.policy = policy or DEFAULT_POLICY
         self.extractor = extractor
+        self.embed_fn = embed_fn
 
     async def run(self, scope_key: Optional[str] = None, *, now: Optional[float] = None) -> ConsolidationReport:
         """跑一轮整理。scope_key 为 None 时整理全库。"""
@@ -142,14 +145,14 @@ class ConsolidationService:
         if self.config.maintenance.enable_merge:
             report.merged = self._merge_pass(scope_key, report)
         if self.config.maintenance.enable_supersede:
-            report.superseded = self._supersede_pass(scope_key)
+            report.superseded = self._supersede_pass(scope_key, report)
         if self.config.maintenance.enable_reflect:
             report.reflected = await self._reflect_pass(scope_key, report)
         report.purged += self._trim_pass(scope_key)
         report.purged += self._purge_pass(ts)
         return report
 
-    def _scope_keys(self, scope_key: Optional[str]) -> List[str]:
+    def _scope_keys(self, scope_key: Optional[str]) -> list[str]:
         """要整理的作用域列表。
 
         ⚠ 没指定作用域时（WebUI 的「整理」按钮、命令行 `fade`），
@@ -259,14 +262,16 @@ class ConsolidationService:
                     combined = merge_memories(combined, loser)
                 self.store.update(combined, fts_text(combined.content))
                 for loser in losers:
-                    self.store.delete(loser.id)
+                    # 合并属于同义去重，重映射观察佐证链而非误标失效
+                    self.store.relink_derived_source(scope_key, loser.id, combined.id)
+                    self.store.delete(loser.id, cascade_observations=False)
                     merged += 1
             except Exception as exc:
                 ids_str = "/".join(f"#{m.id}" for m in group)
                 report.errors.append(f"合并 {ids_str} 失败: {exc}")
         return merged
 
-    def _supersede_pass(self, scope_key: Optional[str]) -> int:
+    def _supersede_pass(self, scope_key: Optional[str], report: ConsolidationReport) -> int:
         """矛盾仲裁：新事实取代旧事实。"""
 
         count = 0
@@ -275,10 +280,12 @@ class ConsolidationService:
                 if older.id == newer.id:
                     continue
                 try:
-                    self.store.mark_superseded(older.id, newer.id)
-                    count += 1
-                except Exception:
-                    continue
+                    if self.store.mark_superseded(
+                        older.id, newer.id, respect_manual_pin=True
+                    ):
+                        count += 1
+                except Exception as exc:
+                    report.errors.append(f"取代 #{older.id}->#{newer.id} 失败: {exc}")
         return count
 
     def _purge_pass(self, now: float) -> int:
@@ -377,6 +384,27 @@ class ConsolidationService:
         if len(memories) < self.config.maintenance.reflect_min_sources:
             return 0
 
+        # 护栏 1：基于当前源记忆集合计算增量指纹；若未发生变化则不再重复调用 LLM
+        valid_ids = {m.id for m in memories}
+        fp_src = "\n".join(f"{m.id}:{m.content}" for m in sorted(memories, key=lambda x: x.id))
+        source_fp = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
+        existing_obs = self.store.iter_owned_scope(
+            scope_key,
+            statuses=("active", "fading", "gisted"),
+            kinds=[MemoryKind.OBSERVATION.value],
+            limit=200,
+        )
+        # 待复核的旧观察不阻挡新一轮重算与去重，待新观察写入后由新观察接替
+        fresh_obs = [
+            obs for obs in existing_obs if not bool((obs.meta or {}).get("needs_review"))
+        ]
+        stale_obs = [
+            obs for obs in existing_obs if bool((obs.meta or {}).get("needs_review"))
+        ]
+        if any(str((obs.meta or {}).get("reflect_fp") or "") == source_fp for obs in fresh_obs):
+            return 0
+        existing_hashes = {obs.content_hash for obs in fresh_obs if obs.content_hash}
+
         # 构造 prompt
         facts_text = "\n".join(f"- #{m.id}: {m.content}" for m in memories)
         prompt = f"以下是需要归纳的记忆：\n{facts_text}"
@@ -399,28 +427,35 @@ class ConsolidationService:
         if not items:
             return 0
 
+        created: list[Memory] = []
         reflected = 0
         for item in items:
             if not isinstance(item, dict):
                 continue
             content = str(item.get("content") or "").strip()
-            source_ids = item.get("source_ids") or []
-            if not content or not source_ids:
+            raw_source_ids = item.get("source_ids") or []
+            if not content or not raw_source_ids:
                 continue
 
-            # 校验 source_ids 都是合法的 int
-            try:
-                source_ids = [int(sid) for sid in source_ids]
-            except (TypeError, ValueError):
-                continue
-            if len(source_ids) < 2:
+            # 护栏 2：严格白名单校验 source_ids（必须属于本轮传入的同作用域记忆）
+            filtered_ids: list[int] = []
+            seen_sids: set[int] = set()
+            for sid in raw_source_ids:
+                try:
+                    sid_int = int(sid)
+                except (TypeError, ValueError):
+                    continue
+                if sid_int in valid_ids and sid_int not in seen_sids:
+                    seen_sids.add(sid_int)
+                    filtered_ids.append(sid_int)
+            filtered_ids.sort()
+            if len(filtered_ids) < 2:
                 continue
 
             # 构造 observation 记忆
             importance = float(item.get("importance") or 0.8)
             importance = max(0.5, min(0.95, importance))
 
-            # 构造 observation 记忆（直接建 Memory，不走 draft → engine 那条路）
             mem = Memory(
                 id=0,
                 scope_key=scope_key,
@@ -434,10 +469,45 @@ class ConsolidationService:
                 predicate="",
                 object="",
                 source="reflect",
-                meta={"derived_from": source_ids},
+                meta={"derived_from": filtered_ids, "reflect_fp": source_fp},
             )
-            self.store.add(mem, fts_text(content))
+            # 护栏 3：避免与仍有效的已有观察（或本轮刚生成的观察）重复写入
+            if mem.content_hash and mem.content_hash in existing_hashes:
+                continue
+            if any(similarity(content, obs.content) >= 0.72 for obs in fresh_obs):
+                continue
+            if any(similarity(content, cm.content) >= 0.72 for cm in created):
+                continue
+
+            new_id = self.store.add(mem, fts_text(content))
+            mem.id = new_id
+            if mem.content_hash:
+                existing_hashes.add(mem.content_hash)
+            created.append(mem)
             reflected += 1
+
+        # 接替：新观察覆盖了旧观察的佐证源时，让待复核旧观察退场并留下取代链
+        for old_obs in stale_obs:
+            old_ids = set()
+            for item in (old_obs.meta or {}).get("derived_from") or []:
+                try:
+                    old_ids.add(int(item))
+                except (TypeError, ValueError):
+                    continue
+            for new_obs in created:
+                new_ids = set((new_obs.meta or {}).get("derived_from") or [])
+                if old_ids and (old_ids & new_ids or similarity(old_obs.content, new_obs.content) >= 0.55):
+                    self.store.mark_superseded(
+                        old_obs.id, new_obs.id, respect_manual_pin=True
+                    )
+                    break
+
+        # 护栏 4：补算观察结论的语义向量，使向量检索可召回
+        if created and self.embed_fn is not None:
+            try:
+                await self.embed_fn(created)
+            except Exception as exc:
+                report.errors.append(f"归纳向量化 #{scope_key} 失败: {exc}")
 
         return reflected
 

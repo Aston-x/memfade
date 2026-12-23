@@ -102,6 +102,10 @@ class MemoryDraft:
     meta: dict[str, Any] = field(default_factory=dict)
     cross_scope: bool = False
     """是否显式允许跨会话共享。抽取器只能对「用户主动要求记住」的内容置 True。"""
+    valid_from: Optional[float] = None
+    """生效时间戳（秒，可选）。NULL 表示不限制生效起始时间。"""
+    valid_to: Optional[float] = None
+    """失效时间戳（秒，可选）。被取代或限时到期时填入，保留历史时间线。"""
 
 
 @dataclass
@@ -136,6 +140,8 @@ class Memory:
     object: str = ""
     source: str = ""
     superseded_by: Optional[int] = None
+    valid_from: Optional[float] = None
+    valid_to: Optional[float] = None
     meta: dict[str, Any] = field(default_factory=dict)
     embedding: Optional[bytes] = None
 
@@ -172,6 +178,8 @@ class Memory:
             "object": self.object,
             "source": self.source,
             "superseded_by": self.superseded_by,
+            "valid_from": self.valid_from,
+            "valid_to": self.valid_to,
             "meta": dict(self.meta),
         }
 

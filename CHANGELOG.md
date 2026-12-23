@@ -1,5 +1,31 @@
 # 更新日志
 
+## 0.4.3（2026-12-23）
+
+这一版聚焦**事实仲裁零误杀、佐证级联闭环、轻量有效期、向量缓存加速与适配器模块化**：
+
+### 冲突仲裁与去重防误杀（``memfade/store.py`` / ``memfade/dedup.py`` / ``memfade/engine.py``）
+- **区分单值互斥谓语与多值累加谓语**：仅对明确单值属性（住在/职业/生日/学校/身高……）在同主语下比较不同值；「喜欢」「爱喝」「不吃」「怕」等多值偏好不再互相取代。
+- **结构化极性互反检测**：同主语、同宾语但谓语极性互反（如「喜欢」vs「不喜欢」）仍可正确取代。
+- **兜底判定全面收紧**：``_same_fact_different_tail`` 改为匹配「主语 + 单值谓语」（含 ≤4 字短宾语共同前缀，如「北京朝阳区」vs「北京海淀区」）；``_polarity_conflict`` 移除易误伤单字「非/别/无/未」，排除固定非否定搭配与不同时间锚点，短句后缀仅放行明确修饰前缀；至少一方缺完整三元组时走严格兜底，严格按 ``(created_at, id)`` 排序方向。
+- **区分手工置顶与种类自动保护**：``engine.pin()`` 写入 ``meta["manual_pin"] = True``；手工置顶、``OBSERVATION``、``EPISODIC``、``GIST`` 永不被自动冲突仲裁取代；自动保护的偏好/关系仍永不衰减与淘汰，但在发生明确极性翻转时允许新偏好接替旧偏好。
+- **去重防误并**：``is_near_duplicate`` 与 ``find_duplicates`` 拒绝合并极性相反或核心数字不同的高相似句。
+
+### 观察归纳佐证级联失效与轻量有效期（Schema v3）
+- **无损升级 Schema v3**：新增 ``valid_from`` / ``valid_to`` 可空列与 ``schema_meta`` 键值表；老库自动 ``ALTER TABLE`` 补齐。
+- **佐证级联失效闭环**：源记忆经 ``forget``（软/硬）、``delete``、``edit_memory``（含 ``repair``）或 ``mark_superseded`` 变动时，自动将依赖它的观察结论标记 ``meta["stale_sources"]`` / ``meta["needs_review"] = True`` 并按剩余有效源降权/退入 ``FADING``；去重合并时通过 ``relink_derived_source`` 重映射佐证 ID 而非误标失效。
+- **待复核观察接替**：新一轮 ``reflect`` 跳过待复核旧观察的指纹与相似度阻挡，写出新观察后自动取代旧观察并写入 ``valid_to``。
+- **有效期与待复核渲染**：``valid_to <= now``、``valid_from > now`` 及 ``needs_review`` 自动退入回声层并提示对应日期或待复核状态；``build_context`` 透传 ``now``。
+
+### 向量矩阵惰性缓存、模型元数据与异步不阻塞
+- **预归一化向量缓存**：按 ``(scope_key, kinds, dim)`` 惰性缓存 L2 单位化矩阵（上限 64 项）；任一增删改/跨作用域/状态/向量变更严格失效（跨作用域或不确定归属直接全清），杜绝脏读。实测 500 条 × 128 维热查较冷建提速约 21.8×。
+- **嵌入维度元数据与安全重嵌**：``schema_meta`` 记录 ``embedding_model`` / ``embedding_dim``，检测到维度不匹配时发去重告警并跳过脏向量；新增 ``MemoryEngine.reembed_all()``（先探活新模型确认非空维度，失败不破坏旧向量，拒绝单作用域混维重嵌）；``health_check()`` 暴露模型/维度/失配数/缓存条目数。
+- **异步不阻塞封装**：新增 ``arecall`` / ``abuild_context`` / ``aprofile``（基于 ``asyncio.to_thread``）；MaiBot 适配器热路径已切换并修复 ``_inject_into_extra_prompt`` 重复强化问题。
+
+### 适配器拆分与离线评测
+- **MaiBot 适配器模块化**：将 ``adapters/maibot/plugin.py``（原 2203 行）拆出 ``memfade_adapter/{config,clients,commands,panel_api}.py``，主文件保持直接持有全部装饰器方法与原有导出符号。
+- **中文长程记忆评测脚本**：新增 ``scripts/eval_memory.py``，纯离线确定性评测 8 大场景（8/8 通过）。
+
 ## 0.4.2（2026-11-03）
 
 这一版补齐了 COMPARISON.md 里标的最大差距：**观察归纳（reflect）**。
@@ -32,6 +58,20 @@ reflect_min_active = 5
 已有 observation 不重复归纳。全量 318 项通过。
 
 详见 ``docs/ARCHITECTURE.md``「观察归纳（reflect）」章节。
+
+### P0 可靠性与命令隔离加固（同版本补齐）
+
+- **观察归纳（reflect）四条护栏**（``memfade/consolidate.py``）：
+  1. 增量指纹防重复触发（源记忆集合未变化时跳过 LLM 调用，省 token 防炸库）；
+  2. ``source_ids`` 白名单校验（剔除模型编造或跨作用域 ID，去重后少于 2 条不入库）；
+  3. 观察结论去重（按 ``content_hash`` 与文本相似度 ``>=0.72`` 拦截重复观察）；
+  4. 写入后自动触发 ``embed_fn`` 补算向量，使语义检索可召回观察结论。
+- **MaiBot 适配器命令拦截与回执隔离**（``adapters/maibot/plugin.py``）：
+  - ``cmd_memory`` / ``cmd_remember`` / ``cmd_forget`` 返回拦截等级统一由 ``0`` / ``1`` 改为 ``2``（完全拦截且对 replyer 隐藏，防止命令漏进大脑）；
+  - 命令回执 ``ctx.send.text(...)`` 统一补充 ``storage_message=False, sync_to_maisaka_history=False``（面板仅展示给用户，不污染对话库与上下文）；
+  - 补齐 ``MaintenanceSectionConfig``（``[maintenance]``）并在 ``_build_engine_config()`` 中完整透传 ``enable_reflect`` / ``reflect_*``。
+- **版本号对齐**：``pyproject.toml``、``memfade/__init__.py``、``adapters/maibot/_manifest.json`` 统一为 ``0.4.2``，并同步更新 ``docs/COMPARISON.md``。
+- **回归测试**：``tests/test_reflect.py`` 新增增量指纹、幻觉 ID 拦截、相似观察去重、补算向量回调 4 项用例。
 
 ## 0.4.1（2026-11-03）
 

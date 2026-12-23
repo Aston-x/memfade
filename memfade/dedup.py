@@ -16,11 +16,24 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from typing import Sequence
 
 from .textutil import normalized_hash, similarity
 from .types import Memory
+
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _has_conflicting_numbers(a: str, b: str) -> bool:
+    """两条文本都含数字且数字序列不同时，拒绝当作重复合并。"""
+
+    nums_a = _NUMBER_RE.findall(a or "")
+    nums_b = _NUMBER_RE.findall(b or "")
+    if not nums_a or not nums_b:
+        return False
+    return nums_a != nums_b
 
 
 def is_exact_duplicate(a: Memory, b: Memory) -> bool:
@@ -30,10 +43,16 @@ def is_exact_duplicate(a: Memory, b: Memory) -> bool:
 
 
 def is_near_duplicate(a: Memory, b: Memory, threshold: float = 0.82) -> bool:
-    """近似重复判定。"""
+    """近似重复判定。极性相反或关键数字不同的文本绝不当作重复。"""
 
     if is_exact_duplicate(a, b):
         return True
+    if _has_conflicting_numbers(a.content, b.content):
+        return False
+    from .store import _polarity_conflict
+
+    if _polarity_conflict(a.content, b.content):
+        return False
     return similarity(a.content, b.content) >= threshold
 
 
@@ -112,6 +131,12 @@ def find_duplicates(
         for j in range(i + 1, len(items)):
             a, b = items[i], items[j]
             if (a.id, b.id) in exact_pairs or (b.id, a.id) in exact_pairs:
+                continue
+            if _has_conflicting_numbers(a.content, b.content):
+                continue
+            from .store import _polarity_conflict
+
+            if _polarity_conflict(a.content, b.content):
                 continue
             if similarity(a.content, b.content) >= threshold:
                 pairs.append((a, b))

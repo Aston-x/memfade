@@ -371,8 +371,15 @@ reflect_min_active = 5
 
 1. **可审计**：人可以看出这条观察是从哪些事实归纳出来的；
 2. **可追溯**：如果某条观察错了，可以顺着佐证链找到源头；
-3. **可更新**：如果某条源记忆被修正，可以重新归纳这条观察。
+3. **可更新**：如果某条源记忆被修改、归档、删除或取代，``v0.4.3`` 会自动把引用它的观察标记 ``needs_review`` / ``stale_sources`` 并适度降权，待下一轮 ``reflect`` 生成新观察后接替旧观察并填入 ``valid_to``（去重合并则重映射 ID 不误伤）。
 
 这是 memfade 「可审计」原则的延伸（详见 README 第 2.5 节）。
+
+## 轻量有效期与向量缓存（v0.4.3 / Schema v3）
+
+- ``memories`` 表新增可空列 ``valid_from`` / ``valid_to``，配合 ``schema_meta`` 键值表记录 ``embedding_model`` 与 ``embedding_dim``；老库 v2 自动无损迁移至 v3。
+- 冲突取代（``mark_superseded``）自动回填 ``valid_to`` 保留时间线；过期、未生效或待复核条目在检索组装时自动退入回声层并提示状态。
+- ``MemoryStore.search_vector`` 按 ``(scope_key, kinds, dim)`` 惰性缓存预归一化矩阵（上限 64 项），跨作用域或不确定归属变更直接全清杜绝脏读。
+- ``MemoryEngine.reembed_all()`` 支持更换嵌入模型时先探活再全库安全重嵌；``arecall`` / ``abuild_context`` / ``aprofile`` 通过 ``asyncio.to_thread`` 保护宿主事件循环。
 
 
